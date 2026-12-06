@@ -168,13 +168,7 @@ locals {
     "((assertion.event_name == 'release' && assertion.ref.startsWith('refs/tags/v')) || assertion.event_name == 'workflow_dispatch')",
     "(${join(" || ", [for id, caller in local.release_callers : "(assertion.repository_id == '${id}' && assertion.repository == '${caller.repo}' && (assertion.ref == '${caller.ref}' || assertion.event_name == 'release') && assertion.environment in ${caller.environments})"])})"
   ])
-  # Transitional: the commit-pinned automatic releases (gcp-cd.yml of each product repository calling the
-  # reusable workflows in capstone_code_BE). Removed once every repository releases through capstone_deploy.
-  legacy_cd_condition = join(" || ", [
-    "(assertion.repository_id in ['${local.github_repos.be.id}', '${local.github_repos.web.id}'] && assertion.ref == 'refs/heads/main' && assertion.workflow_ref == assertion.repository + '/.github/workflows/gcp-cd.yml@refs/heads/main' && (assertion.environment == 'image-publish' || (assertion.environment == 'production' && 'job_workflow_ref' in assertion && assertion.job_workflow_ref == '${local.cd_workflow}')))",
-    "(assertion.repository_id == '${local.ai_repo_id}' && assertion.ref == '${local.ai_release_ref}' && assertion.workflow_ref == assertion.repository + '/.github/workflows/gcp-cd.yml@${local.ai_release_ref}' && (assertion.environment == 'image-publish' || (assertion.environment in ['production', 'ai-production'] && 'job_workflow_ref' in assertion && assertion.job_workflow_ref == '${local.ai_cd_workflow}')))"
-  ])
-  github_condition = "assertion.repository_owner_id == '${local.github_owner_id}' && 'environment' in assertion && ((${local.release_condition})${var.legacy_cd_enabled ? " || ${local.legacy_cd_condition}" : ""})"
+  github_condition = "assertion.repository_owner_id == '${local.github_owner_id}' && 'environment' in assertion && (${local.release_condition})"
 }
 
 resource "google_service_account_iam_member" "publisher_federation" {
@@ -191,7 +185,7 @@ resource "google_service_account_iam_member" "deployer_federation" {
   member             = "principalSet://iam.googleapis.com/${google_iam_workload_identity_pool.github.name}/attribute.job_scope/${each.value.id}_production"
 }
 
-# The AI automatic release (gcp-ai-cd-reusable.yml, pinned by ai_cd_workflow_sha) widens and narrows the app's AI
+# The AI release (release.yml of capstone_deploy) widens and narrows the app's AI
 # attestation as the app deployer from the AI repository's own production environment.
 resource "google_service_account_iam_member" "deployer_federation_ai" {
   service_account_id = google_service_account.deployer.name
