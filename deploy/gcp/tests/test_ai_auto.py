@@ -272,10 +272,6 @@ class AiAutoTest(unittest.TestCase):
             with self.assertRaises(ReleaseError):
                 ai_auto.read_command(bad)
 
-
-if __name__ == '__main__':
-    unittest.main()
-
     def test_image_cleanup_keeps_current_and_previous_and_never_fails(self):
         old, new = AI_IMAGE, AI_IMAGE[:-64] + '2' * 64
         command = ai_auto.prune_command(sorted({old, new}))
@@ -292,3 +288,7 @@ if __name__ == '__main__':
 
         ai_auto.prune({'target': {'image': new}, 'currentAi': {'image': old}}, ssh)
         self.assertEqual(calls, [(command, False)])
+
+
+if __name__ == '__main__':
+    unittest.main()
