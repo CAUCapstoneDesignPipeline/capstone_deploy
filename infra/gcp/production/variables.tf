@@ -65,7 +65,7 @@ variable "db_disk_size_gb" {
 }
 
 variable "github_federation_enabled" {
-  description = "Keep false until new GCP workflows and GitHub environments have been reviewed."
+  description = "Enable GitHub Actions workload identity federation for the release workflow of capstone_deploy."
   type        = bool
   default     = false
 }
@@ -87,20 +87,17 @@ locals {
     be  = { id = "1397266620", name = "capstone_code_BE", registry = "capstone-be" }
     web = { id = "1397258129", name = "capstone_code_FE", registry = "capstone-web" }
   }
-  # These paths are the planned GCP workflows, deliberately separate from existing AWS workflows.
-  deploy_workflow = "${local.github_owner}/capstone_code_BE/.github/workflows/gcp-deploy-reusable.yml@${var.app_deploy_workflow_sha}"
   # Automatic image-only release (gcp-cd.yml on a main push). UNCONFIGURED never matches a job_workflow_ref.
   cd_workflow = "${local.github_owner}/capstone_code_BE/.github/workflows/gcp-cd-reusable.yml@${var.app_cd_workflow_sha}"
   # Automatic AI release (AI gcp-cd.yml on a develop push). UNCONFIGURED never matches.
   ai_cd_workflow = "${local.github_owner}/capstone_code_BE/.github/workflows/gcp-ai-cd-reusable.yml@${var.ai_cd_workflow_sha}"
   secret_ids     = toset(["db-password", "jwt-secret", "google-client-secret", "allowed-emails"])
+  # The single release workflow of the deploy repository. Its main branch is protected and holds only deploy
+  # code, so the branch itself is the reviewed pin: no commit SHA to move when the tool changes.
+  release_workflow = "${local.github_owner}/capstone_deploy/.github/workflows/release.yml@refs/heads/main"
 }
 
-variable "app_deploy_workflow_sha" {
-  description = "Reviewed immutable BE reusable workflow commit, remotely reachable before federation activation."
-  type        = string
-  default     = "UNCONFIGURED"
-}
+
 variable "app_cd_workflow_sha" {
   description = "Reviewed immutable BE commit of gcp-cd-reusable.yml for the automatic release; UNCONFIGURED disables it."
   type        = string
@@ -119,39 +116,9 @@ variable "ai_cd_workflow_sha" {
     error_message = "Automatic AI release pin must be a full commit SHA or UNCONFIGURED."
   }
 }
-variable "ai_deploy_workflow_sha" {
-  description = "Reviewed immutable AI reusable workflow commit."
-  type        = string
-  default     = "UNCONFIGURED"
-}
-resource "terraform_data" "federation_gate" {
-  lifecycle {
-    precondition {
-      condition     = !var.github_federation_enabled || (can(regex("^[a-f0-9]{40}$", var.app_deploy_workflow_sha)) && can(regex("^[a-f0-9]{40}$", var.ai_deploy_workflow_sha)))
-      error_message = "Federation activation requires both reviewed immutable reusable workflow SHAs."
-    }
-  }
-}
 
-variable "github_app_publish_only" {
-  description = "Enable only manual main-branch BE and FE image publishers. Production deploy and AI identities are excluded."
+variable "legacy_cd_enabled" {
+  description = "Transitional: also trust the commit-pinned gcp-cd workflows (app_cd_workflow_sha, ai_cd_workflow_sha)."
   type        = bool
   default     = false
-  validation {
-    condition     = !(var.github_app_publish_only && var.github_federation_enabled)
-    error_message = "Select either app image publication or full federation."
-  }
-}
-
-variable "github_app_deploy_only" {
-  description = "Allow only BE/FE manual production deploy jobs invoking the pinned BE reusable workflow."
-  type        = bool
-  default     = false
-  validation {
-    condition = !var.github_app_deploy_only || (
-      !var.github_app_publish_only && !var.github_federation_enabled &&
-      can(regex("^[a-f0-9]{40}$", var.app_deploy_workflow_sha))
-    )
-    error_message = "App-only deployment requires a pinned workflow SHA and both other federation modes disabled."
-  }
 }

@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+.DS_Store
+/.local/
+
+# Terraform: state location, real inputs and saved plans stay local
+.terraform/
+backend.tf
+backend.hcl
+*.tfvars
+*.tfvars.json
+*.tfplan

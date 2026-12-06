@@ -1,17 +1,21 @@
 #!/usr/bin/env python3
-"""Automatic app release from a main push.
+"""App release: image swap, configuration change, reviewed manifest or rollback.
 
 The host's own release state (gs://<releases>/<scope>/state.json, written by engine.run with a generation match)
 is the base. The next manifest changes only the calling component's image and source; everything else
 (secrets, config, proxy, AI pins, bootstrap) is copied.
 
 A BE source that only appends Flyway migrations also moves the schema: before submitting, this takes an on-demand
-Cloud SQL backup and writes the host's backup evidence (the same file host.py preflight requires of a reviewed
-manual release), then the manifest records the backup and the new inventory. A source that edits, removes or
-reorders an applied migration still stops here and keeps the reviewed manual release (gcp-deploy.yml).
+Cloud SQL backup and writes the host's backup evidence, then the manifest records the backup and the new inventory.
+A source that edits, removes or reorders an applied migration stops here; that needs a reviewed manifest.
+
+  deploy     swap the calling component's image (the released commit)
+  config     overlay config/app.json (secret versions, proxy, pins, AI settings) on the recorded release
+  manifest   submit deploy/gcp/releases/<MANIFEST>.json of this tool commit as reviewed
+  rollback   return to the recorded previous release
 
   auto.py validate    caller identity and inputs, before cloud authentication
-  auto.py             derive, submit over IAP, observe (same host protocol as pipeline.py)
+  auto.py             derive, submit over IAP, observe
 """
 import copy
 import hashlib
@@ -25,15 +29,19 @@ import sys
 import time
 import urllib.request
 
-from contract import ReleaseError, checksum, match, require, validate, validate_request, DIGEST, ID, SHA
+import caller
+from contract import AI_FIELDS, ReleaseError, checksum, match, require, validate, validate_request, ai_enabled, ID
 import pipeline
 from storage import Cloud
 
 BUCKET = 'capsnote-169516793433-releases'
 # host.py release_scope() for the cold-start production host (COLD_SCOPE).
 SCOPE = 'cold-start/capstone_live/'
-WORKFLOW = '/.github/workflows/gcp-cd.yml@refs/heads/main'
-EVENTS = ('push', 'workflow_dispatch')
+CONFIG = 'config/app.json'
+CONFIG_FIELDS = ('proxy', 'configRevision', 'bootstrapRevision', 'secretVersions')
+# The AI image, release and attestation move with the AI release (ai_auto.py), never with configuration.
+CONFIG_AI_FIELDS = tuple(k for k in AI_FIELDS if k not in ('release', 'attestationSha256'))
+RELEASES = 'deploy/gcp/releases'
 MIGRATIONS = 'src/main/resources/db/migration'
 MIGRATION_FILE = re.compile(r'V([1-9][0-9]*)__[A-Za-z0-9_]+\.sql')
 SQL = 'https://sqladmin.googleapis.com/v1/projects/capsnote/'
@@ -43,24 +51,9 @@ BACKUP_WAIT = 1200
 
 
 def identity(env, root):
-    """Same numeric caller rules as pipeline.prepare, for the push/dispatch CD workflow."""
-    repo = env.get('GITHUB_REPOSITORY')
-    require(repo in pipeline.REPOSITORIES, 'Unapproved caller')
-    number, component = pipeline.REPOSITORIES[repo]
-    require(env.get('GITHUB_REPOSITORY_ID') == number and env.get('GITHUB_REPOSITORY_OWNER_ID') == pipeline.OWNER,
-            'Wrong numeric identity')
-    require(env.get('GITHUB_REF') == 'refs/heads/main' and env.get('GITHUB_EVENT_NAME') in EVENTS, 'Main push or dispatch only')
-    require(env.get('GITHUB_WORKFLOW_REF') == repo + WORKFLOW, 'Wrong caller workflow')
-    require(env.get('GCP_DEPLOY_ENABLED') == 'true', 'Deployment disabled')
-    require(env.get('COMPONENT') == component, 'Caller may only select its own component')
-    operation = env.get('OPERATION')
-    require(operation in ('deploy', 'rollback'), 'Invalid operation')
-    require(match(SHA, env.get('DEPLOY_TOOL_SHA')), 'Immutable tool required')
-    actual = subprocess.check_output(['git', '-C', str(root), 'rev-parse', 'HEAD'], text=True).strip()
-    require(actual == env['DEPLOY_TOOL_SHA'], 'Tool checkout mismatch')
-    if operation == 'deploy':
-        require(match(SHA, env.get('SOURCE_SHA')) and env.get('SOURCE_SHA') == env.get('GITHUB_SHA'), 'Deploy only the pushed commit')
-        require(match(DIGEST, env.get('IMAGE_DIGEST')), 'Immutable digest required')
+    """Caller rules of caller.identity for the app host."""
+    component, operation = caller.identity(env, root)
+    require(component in ('be', 'web'), 'Unsupported component')
     require(env.get('GCP_PROJECT_ID') == 'capsnote' and env.get('GCP_ZONE') == 'asia-northeast3-a'
             and env.get('GCP_VM_NAME') == 'capsnote-prod-app', 'Wrong deployment target')
     return component, operation
@@ -125,6 +118,36 @@ def derive(base, component, source, digest, inventory, now, backup=None):
     return validate(manifest)
 
 
+def configure(base, config, now):
+    """Recorded release with the reviewed configuration, or None when it already has it."""
+    validate(base)
+    expected = set(CONFIG_FIELDS) | ({'ai'} if ai_enabled(base) else set())
+    require(isinstance(config, dict) and set(config) == expected, 'Configuration must list exactly ' + ', '.join(sorted(expected)))
+    manifest = copy.deepcopy(base)
+    for key in CONFIG_FIELDS:
+        manifest[key] = copy.deepcopy(config[key])
+    if ai_enabled(base):
+        require(isinstance(config['ai'], dict) and set(config['ai']) == set(CONFIG_AI_FIELDS), 'Unexpected AI configuration fields')
+        manifest['ai'].update(copy.deepcopy(config['ai']))
+    if manifest == base:
+        return None
+    flyway = base['flyway']
+    require(flyway['after'] in flyway['rollbackCompatibleWith'], 'Base schema must stay rollback compatible')
+    manifest['flyway']['before'] = flyway['after']
+    manifest['releaseId'] = 'cd-config-%s-%s' % (time.strftime('%Y%m%d%H%M%S', time.gmtime(now)), checksum(config)[:7])
+    return validate(manifest)
+
+
+def reviewed(root, name, current):
+    """A manifest committed to this tool repository; None when it is already the recorded release."""
+    require(match(ID, name), 'Reviewed manifest ID required')
+    path = root / RELEASES / (name + '.json')
+    require(path.is_file() and not path.is_symlink(), 'Reviewed manifest not found')
+    manifest = validate(json.loads(path.read_text()))
+    require(manifest['releaseId'] == name, 'Manifest file name must be its release ID')
+    return None if manifest == current else manifest
+
+
 def needs_backup(state, component, operation, source, digest, inventory):
     """True when a deploy of this source would migrate the recorded current schema."""
     current = (state or {}).get('current')
@@ -137,16 +160,23 @@ def needs_backup(state, component, operation, source, digest, inventory):
     return migration_target(current['flyway'], inventory) is not None
 
 
-def plan(state, component, operation, source=None, digest=None, inventory=None, now=None, backup=None):
+def plan(state, component, operation, source=None, digest=None, inventory=None, now=None, backup=None, config=None,
+         manifest=None):
     """Host request for the recorded state, or None when there is nothing to do."""
     require(isinstance(state, dict) and state.get('current'), 'No recorded current release')
     current = state['current']
-    if operation == 'rollback':
+    now = time.time() if now is None else now
+    if operation in ('config', 'manifest'):
+        manifest = configure(current, config, now) if operation == 'config' else manifest
+        if manifest is None:
+            return None
+        operation, operation_id = 'deploy', manifest['releaseId']
+    elif operation == 'rollback':
         require(state.get('previous'), 'No previous release to roll back to')
         manifest = validate(copy.deepcopy(state['previous']))
         operation_id = 'cd-rollback-' + current['releaseId'][:51]
     else:
-        manifest = derive(current, component, source, digest, inventory, time.time() if now is None else now, backup)
+        manifest = derive(current, component, source, digest, inventory, now, backup)
         if manifest is None:
             return None
         operation_id = manifest['releaseId']
@@ -164,6 +194,7 @@ def run(env, root, cloud, execute, attempts=2, backup=None):
     """backup(current) takes the backup and writes the host evidence for current; returns the backup reference."""
     component, operation = identity(env, root)
     inventory = migrations(root / 'source') if component == 'be' and operation == 'deploy' else None
+    config = json.loads((root / CONFIG).read_text()) if operation == 'config' else None
     for attempt in range(attempts):
         state, generation = cloud.read('state.json')
         reference = None
@@ -171,10 +202,11 @@ def run(env, root, cloud, execute, attempts=2, backup=None):
             require(backup is not None, 'Migration release requires a backup')
             print('Migrations appended; backing up before releasing over %s' % state['current']['releaseId'])
             reference = backup(state['current'])
+        manifest = reviewed(root, env.get('MANIFEST'), state['current']) if operation == 'manifest' else None
         request = plan(state, component, operation, env.get('SOURCE_SHA'), env.get('IMAGE_DIGEST'), inventory,
-                       backup=reference)
+                       backup=reference, config=config, manifest=manifest)
         if request is None:
-            print('Production already runs this image; nothing to deploy')
+            print('Production already runs this; nothing to release')
             return None
         print('Releasing %s over %s' % (request['manifest']['releaseId'], request['expectedRelease']))
         try:
@@ -183,7 +215,7 @@ def run(env, root, cloud, execute, attempts=2, backup=None):
         except ReleaseError:
             # Retry only when another release committed meanwhile (stale expected release); never after our own failure.
             _, latest = cloud.read('state.json')
-            if latest == generation or attempt + 1 == attempts or operation == 'rollback':
+            if latest == generation or attempt + 1 == attempts or operation != 'deploy':
                 raise
             print('Another release committed meanwhile; deriving again from the new state')
 

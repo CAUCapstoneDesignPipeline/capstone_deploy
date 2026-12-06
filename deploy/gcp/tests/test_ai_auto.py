@@ -8,10 +8,10 @@ from test_ai_release import AI_IMAGE, CA, ai_manifest, sha
 from contract import ReleaseError
 import ai_attestation as att
 import ai_auto
+import caller
 import host
-import pipeline
 
-AI = ai_auto.REPOSITORY
+AI = 'CAUCapstoneDesignPipeline/capstone_code_AI'
 DIGEST = 'sha256:' + '7' * 64
 NOW = 1794700000
 USED = sorted(set(host.AI_DEFAULT_PROFILES.values()))
@@ -58,7 +58,7 @@ class FakeSource:
 
 def ai_release(name='ai-fixture-v3', image=AI_IMAGE, source='b' * 40):
     return {'schemaVersion': 1, 'kind': 'ai', 'releaseId': name, 'image': image, 'sourceSha': source,
-            'bootstrapRevision': 'd' * 40, 'configRevision': 'e' * 64, 'idf': {'sha256': 'c' * 64},
+            'bootstrapRevision': 'd' * 40, 'configRevision': 'e' * 64, 'idf': {'sha256': 'c' * 64, 'sourceSha': source},
             'model': dict(host.AI_EMBEDDING), 'profiles': USED + ['extract-hybrid-1'], 'tls': {'caSha256': sha(CA)},
             'provider': {'name': 'anthropic', 'models': {'facts': 'claude-opus-5-5', 'explain': 'claude-opus-5-5', 'sound': 'claude-opus-5-5'}}}
 
@@ -75,10 +75,10 @@ def world(code=b'v1'):
 
 
 def env(**extra):
-    value = {'GITHUB_REPOSITORY': AI, 'GITHUB_REPOSITORY_ID': ai_auto.REPOSITORY_ID, 'GITHUB_REPOSITORY_OWNER_ID': pipeline.OWNER,
-             'GITHUB_REF': 'refs/heads/develop', 'GITHUB_EVENT_NAME': 'push', 'GITHUB_SHA': '9' * 40,
-             'GITHUB_WORKFLOW_REF': AI + '/.github/workflows/gcp-cd.yml@refs/heads/develop', 'GCP_DEPLOY_ENABLED': 'true',
-             'OPERATION': 'deploy', 'DEPLOY_TOOL_SHA': 'a' * 40, 'SOURCE_SHA': '9' * 40, 'IMAGE_DIGEST': DIGEST}
+    value = {'GITHUB_REPOSITORY': AI, 'GITHUB_REPOSITORY_ID': caller.CALLERS[AI][0], 'GITHUB_REPOSITORY_OWNER_ID': caller.OWNER,
+             'GITHUB_REF': 'refs/heads/develop', 'GITHUB_EVENT_NAME': 'workflow_dispatch', 'GITHUB_SHA': '9' * 40,
+             'GITHUB_WORKFLOW_REF': AI + '/.github/workflows/release.yml@refs/heads/develop', 'GCP_DEPLOY_ENABLED': 'true',
+             'COMPONENT': 'ai', 'OPERATION': 'deploy', 'DEPLOY_TOOL_SHA': 'a' * 40, 'SOURCE_SHA': '9' * 40, 'IMAGE_DIGEST': DIGEST}
     value.update(extra)
     return value
 
@@ -91,16 +91,40 @@ def plan(state, ai_state, release, installed, sources, be=None, exported=None, o
 
 class AiAutoTest(unittest.TestCase):
     def test_identity(self):
-        with patch.object(ai_auto.subprocess, 'check_output', return_value='a' * 40 + '\n'):
+        with patch.object(caller.subprocess, 'check_output', return_value='a' * 40 + '\n'), \
+                patch.object(caller, 'on_branch', return_value=True):
             self.assertEqual(ai_auto.identity(env(), Path('.')), 'deploy')
-            self.assertEqual(ai_auto.identity(env(GITHUB_EVENT_NAME='workflow_dispatch', OPERATION='rollback', IMAGE_DIGEST=''), Path('.')), 'rollback')
+            for operation in ('rollback', 'config'):
+                self.assertEqual(ai_auto.identity(env(OPERATION=operation, IMAGE_DIGEST=''), Path('.')), operation)
+            tag = 'refs/tags/v2026.12.07'
+            self.assertEqual(ai_auto.identity(env(GITHUB_EVENT_NAME='release', GITHUB_REF=tag,
+                                                  GITHUB_WORKFLOW_REF=AI + '/.github/workflows/release.yml@' + tag), Path('.')), 'deploy')
             for key, value in [('GITHUB_REPOSITORY', 'CAUCapstoneDesignPipeline/capstone_code_BE'), ('GITHUB_REPOSITORY_ID', '1'),
-                               ('GITHUB_REF', 'refs/heads/main'), ('GITHUB_EVENT_NAME', 'pull_request'),
-                               ('GITHUB_WORKFLOW_REF', AI + '/.github/workflows/gcp-deploy.yml@refs/heads/develop'),
-                               ('GCP_DEPLOY_ENABLED', 'false'), ('OPERATION', 'x'), ('DEPLOY_TOOL_SHA', 'b' * 40),
-                               ('SOURCE_SHA', '8' * 40), ('IMAGE_DIGEST', 'latest')]:
+                               ('GITHUB_REF', 'refs/heads/main'), ('GITHUB_EVENT_NAME', 'push'),
+                               ('GITHUB_WORKFLOW_REF', AI + '/.github/workflows/ci.yml@refs/heads/develop'),
+                               ('GCP_DEPLOY_ENABLED', 'false'), ('OPERATION', 'manifest'), ('DEPLOY_TOOL_SHA', 'b' * 40),
+                               ('SOURCE_SHA', '8' * 40), ('IMAGE_DIGEST', 'latest'), ('COMPONENT', 'be')]:
                 with self.subTest(key=key), self.assertRaises(ReleaseError):
                     ai_auto.identity(env(**{key: value}), Path('.'))
+
+    def test_config_keeps_image_and_source(self):
+        state, ai_state, release, installed, sources = world()
+        config = {key: copy.deepcopy(value) for key, value in release.items() if key not in ai_auto.RELEASE_FIELDS}
+        del config['idf']['sourceSha']
+        self.assertIsNone(ai_auto.configure_ai(release, config, NOW))
+        self.assertEqual(ai_auto.plan(state, ai_state, release, None, installed, sources, {}, None, 'config', None, None, NOW,
+                                      config), {'noop': True})
+        config['runtime'] = {'maxInflight': 5}
+        sources['b' * 40].extra = {'extract-hybrid-1'}
+        bundle = ai_auto.plan(state, ai_state, release, None, installed, sources, {}, None, 'config', None, None, NOW, config)
+        target = bundle['target']
+        self.assertEqual((target['image'], target['sourceSha'], target['idf']['sourceSha']),
+                         (release['image'], release['sourceSha'], release['sourceSha']))
+        self.assertEqual((target['runtime'], bundle['operation'], bundle['widen']), ({'maxInflight': 5}, 'deploy', None))
+        self.assertTrue(target['releaseId'].startswith('cd-ai-config-'))
+        for bad in (dict(config, image=release['image']), dict(config, idf=dict(config['idf'], sourceSha='c' * 40))):
+            with self.assertRaises(ReleaseError):
+                ai_auto.configure_ai(release, bad, NOW)
 
     def test_changed_stamps_widen_then_narrow(self):
         state, ai_state, release, installed, sources = world()

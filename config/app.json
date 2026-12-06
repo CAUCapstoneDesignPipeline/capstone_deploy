@@ -1,0 +1,22 @@
+{
+  "ai": {
+    "budgetMicrounits": 110000000,
+    "caSha256": "6ce273baf0c57799a377654ae743c32ba6569f5fdc51b6eac61482aa56437729",
+    "currency": "USD",
+    "policySha256": "86ed97567097513ec921badb816defbf8c16f7fdf25d347f8162e40222cc08e2",
+    "pollMs": 5000,
+    "profiles": {},
+    "serviceToken": "projects/capsnote/secrets/capsnote-prod-ai-service-token/versions/1"
+  },
+  "bootstrapRevision": "9e17851fae5ce74e5deac2ec4acb3e0c83c186c2",
+  "configRevision": "80ab0455f54268ded1ab7a6e9f8a09af2d12d12358290f41496e3f02db61f9eb",
+  "proxy": {
+    "image": "gcr.io/cloud-sql-connectors/cloud-sql-proxy@sha256:b0183dada4394925de5ca2ca833ef04706cb0a15a725be18c4c62e83eeae69ac"
+  },
+  "secretVersions": {
+    "allowedEmails": "projects/capsnote/secrets/capsnote-prod-allowed-emails/versions/1",
+    "dbPassword": "projects/capsnote/secrets/capsnote-prod-db-password/versions/1",
+    "googleClientSecret": "projects/capsnote/secrets/capsnote-prod-google-client-secret/versions/1",
+    "jwtSecret": "projects/capsnote/secrets/capsnote-prod-jwt-secret/versions/2"
+  }
+}

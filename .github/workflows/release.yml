@@ -1,0 +1,446 @@
+name: Release
+# The only path to production. BE, FE and AI call this from their own release.yml, on a published GitHub
+# Release (deploy the tagged commit) or a manual dispatch (deploy, config, manifest, rollback).
+# Workload identity federation trusts this file on main, so a change here is a change to production access.
+'on':
+  workflow_call:
+    inputs:
+      component: {required: true, type: string}
+      operation: {required: true, type: string}
+      manifest: {required: false, type: string, default: ''}
+permissions:
+  contents: read
+jobs:
+  # The commit of this file that is running, read from the job's own OIDC claims. Every later job checks out the
+  # tool at exactly this commit.
+  tool:
+    if: vars.GCP_DEPLOY_ENABLED == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      id-token: write
+    outputs:
+      sha: ${{ steps.claims.outputs.sha }}
+    steps:
+    - name: Read the running workflow commit
+      id: claims
+      run: |-
+        python3 - <<'PYCODE'
+        import base64, json, os, re, urllib.request
+        request = urllib.request.Request(os.environ['ACTIONS_ID_TOKEN_REQUEST_URL'] + '&audience=capstone-deploy',
+                                         headers={'Authorization': 'bearer ' + os.environ['ACTIONS_ID_TOKEN_REQUEST_TOKEN']})
+        with urllib.request.urlopen(request, timeout=30) as response:
+            payload = json.load(response)['value'].split('.')[1]
+        claims = json.loads(base64.urlsafe_b64decode(payload + '=' * (-len(payload) % 4)))
+        expected = 'CAUCapstoneDesignPipeline/capstone_deploy/.github/workflows/release.yml@refs/heads/main'
+        if claims.get('job_workflow_ref') != expected or not re.fullmatch('[0-9a-f]{40}', claims.get('job_workflow_sha', '')):
+            raise SystemExit('Release must run from capstone_deploy main')
+        with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+            output.write('sha=' + claims['job_workflow_sha'] + '\n')
+        PYCODE
+
+  publish:
+    needs: tool
+    if: inputs.operation == 'deploy' && vars.GCP_IMAGE_PUBLISH_ENABLED == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    environment: image-publish
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      digest: ${{ steps.metadata.outputs.digest }}
+    env:
+      COMPONENT: ${{ inputs.component }}
+      GCP_IMAGE_PUBLISH_ENABLED: ${{ vars.GCP_IMAGE_PUBLISH_ENABLED }}
+      GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+      GCP_PROJECT_NUMBER: ${{ vars.GCP_PROJECT_NUMBER }}
+      GCP_REGION: ${{ vars.GCP_REGION }}
+      GCP_WIF_PROVIDER: ${{ vars.GCP_WIF_PROVIDER }}
+      GCP_IMAGE_SERVICE_ACCOUNT: ${{ vars.GCP_IMAGE_SERVICE_ACCOUNT }}
+      AR_REPOSITORY: ${{ vars.AR_REPOSITORY }}
+    steps:
+    - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+      with:
+        repository: CAUCapstoneDesignPipeline/capstone_deploy
+        ref: ${{ needs.tool.outputs.sha }}
+        persist-credentials: false
+    - name: Check out the released source with its branch history
+      uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+      with:
+        ref: ${{ github.sha }}
+        path: source
+        fetch-depth: 0
+        persist-credentials: false
+    - name: Validate caller, deploy branch and publication target
+      id: target
+      run: python3 deploy/gcp/publish_image.py preflight
+    - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f
+    - name: Build the released source for Linux amd64
+      uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8
+      with:
+        context: source
+        platforms: linux/amd64
+        load: true
+        push: false
+        tags: ${{ steps.target.outputs.tag }}
+        build-args: |
+          SOURCE_REVISION=${{ github.sha }}
+          ${{ inputs.component == 'ai' && 'UV_EXTRAS=--extra embeddings' || '' }}
+        provenance: false
+        sbom: false
+    - name: Build disposable proxy test helper
+      if: inputs.component == 'web'
+      run: docker build --target build --platform linux/amd64 -t capstone-web-proxy-helper source
+    - name: Verify candidate runtime
+      run: bash deploy/gcp/image-smoke.sh
+      env:
+        TEST_IMAGE: ${{ steps.target.outputs.tag }}
+    - uses: ./.github/actions/gcloud
+      with:
+        workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+        service_account: ${{ vars.GCP_IMAGE_SERVICE_ACCOUNT }}
+    - name: Configure only Seoul registry
+      run: gcloud auth configure-docker asia-northeast3-docker.pkg.dev --quiet
+    - name: Resolve immutable source tag
+      id: existing
+      run: python3 deploy/gcp/publish_image.py lookup
+    - name: Publish the tested image without rebuilding
+      if: steps.existing.outputs.exists != 'true'
+      env:
+        IMAGE_TAG: ${{ steps.target.outputs.tag }}
+      run: docker push "$IMAGE_TAG"
+    - name: Resolve published digest
+      id: published
+      run: python3 deploy/gcp/publish_image.py lookup
+    - name: Pull exact published digest
+      env:
+        IMAGE: ${{ steps.target.outputs.image }}
+        DIGEST: ${{ steps.published.outputs.digest }}
+      run: |-
+        test -n "$DIGEST"
+        docker pull --platform linux/amd64 "$IMAGE@$DIGEST"
+    - name: Verify published image including reruns
+      run: bash deploy/gcp/image-smoke.sh
+      env:
+        TEST_IMAGE: ${{ steps.target.outputs.image }}@${{ steps.published.outputs.digest }}
+    - name: Record source and digest metadata
+      id: metadata
+      run: python3 deploy/gcp/publish_image.py metadata
+      env:
+        IMAGE_DIGEST: ${{ steps.published.outputs.digest }}
+    - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      with:
+        name: image-${{ inputs.component }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+        path: image-metadata.json
+        retention-days: 30
+        if-no-files-found: error
+
+  # BE and FE: one host operation on the app VM.
+  app:
+    needs: [tool, publish]
+    if: always() && inputs.component != 'ai' && needs.tool.result == 'success' && (needs.publish.result == 'success' || (needs.publish.result == 'skipped' && inputs.operation != 'deploy'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    environment: production
+    # BE and FE share the app VM; the host serializes operations and rejects a stale expected release.
+    concurrency:
+      group: gcp-app-release
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      stop_reason: ${{ steps.execute.outputs.stop_reason }}
+    env:
+      COMPONENT: ${{ inputs.component }}
+      OPERATION: ${{ inputs.operation }}
+      MANIFEST: ${{ inputs.manifest }}
+      SOURCE_SHA: ${{ github.sha }}
+      IMAGE_DIGEST: ${{ needs.publish.outputs.digest }}
+      DEPLOY_TOOL_SHA: ${{ needs.tool.outputs.sha }}
+      GCP_DEPLOY_ENABLED: ${{ vars.GCP_DEPLOY_ENABLED }}
+      GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+      GCP_ZONE: ${{ vars.GCP_ZONE }}
+      GCP_VM_NAME: ${{ vars.GCP_VM_NAME }}
+    steps:
+    - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+      with:
+        repository: CAUCapstoneDesignPipeline/capstone_deploy
+        ref: ${{ needs.tool.outputs.sha }}
+        persist-credentials: false
+    - name: Check out the released source (deploy branch check, BE migration inventory)
+      if: inputs.operation == 'deploy'
+      uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+      with:
+        ref: ${{ github.sha }}
+        path: source
+        fetch-depth: 0
+        persist-credentials: false
+    - name: Validate caller and inputs before cloud authentication
+      run: python3 deploy/gcp/auto.py validate
+    - uses: ./.github/actions/gcloud
+      with:
+        workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+        service_account: ${{ vars.GCP_DEPLOY_SERVICE_ACCOUNT }}
+    # Appended Flyway migrations: auto.py takes an on-demand Cloud SQL backup and writes the host's backup
+    # evidence before submitting (deployer custom role capsnoteReleaseBackup).
+    - name: Derive from the recorded release, submit and observe
+      id: execute
+      run: python3 deploy/gcp/auto.py
+
+  # AI: runs AI code (imports app.schemas) with no cloud credential; only its exported JSON leaves the job.
+  ai-schema:
+    needs: tool
+    if: inputs.component == 'ai' && inputs.operation == 'deploy'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      export: ${{ steps.export.outputs.export }}
+    steps:
+    - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+      with:
+        repository: CAUCapstoneDesignPipeline/capstone_deploy
+        ref: ${{ needs.tool.outputs.sha }}
+        path: tool
+        persist-credentials: false
+    - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+      with:
+        ref: ${{ github.sha }}
+        path: ai
+        persist-credentials: false
+    - name: Export the AI response schemas
+      id: export
+      run: |-
+        version=$(python3 -c "import re;print(re.search(r'\[\[package\]\]\nname = \"pydantic\"\nversion = \"([0-9.]+)\"',open('ai/uv.lock').read()).group(1))")
+        python3 -m venv "$RUNNER_TEMP/schema"
+        "$RUNNER_TEMP/schema/bin/pip" install --quiet --disable-pip-version-check "pydantic==$version"
+        "$RUNNER_TEMP/schema/bin/python" tool/deploy/gcp/ai_schema_export.py ai export.json
+        python3 -c "import base64,gzip,json;print('export='+base64.b64encode(gzip.compress(json.dumps(json.load(open('export.json')),sort_keys=True,separators=(',',':')).encode())).decode())" >> "$GITHUB_OUTPUT"
+
+  ai-plan:
+    needs: [tool, publish, ai-schema]
+    if: always() && inputs.component == 'ai' && needs.tool.result == 'success' && ((needs.publish.result == 'success' && needs.ai-schema.result == 'success') || (needs.publish.result == 'skipped' && inputs.operation != 'deploy'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: production
+    concurrency:
+      group: gcp-app-release
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      bundle: ${{ steps.plan.outputs.bundle }}
+      noop: ${{ steps.plan.outputs.noop }}
+      widen: ${{ steps.plan.outputs.widen }}
+      stop_reason: ${{ steps.plan.outputs.stop_reason }}
+    env:
+      COMPONENT: ai
+      OPERATION: ${{ inputs.operation }}
+      SOURCE_SHA: ${{ github.sha }}
+      IMAGE_DIGEST: ${{ needs.publish.outputs.digest }}
+      DEPLOY_TOOL_SHA: ${{ needs.tool.outputs.sha }}
+      GCP_DEPLOY_ENABLED: ${{ vars.GCP_DEPLOY_ENABLED }}
+      GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+      GCP_ZONE: ${{ vars.GCP_ZONE }}
+      GCP_VM_NAME: ${{ vars.GCP_VM_NAME }}
+    steps:
+    - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+      with:
+        repository: CAUCapstoneDesignPipeline/capstone_deploy
+        ref: ${{ needs.tool.outputs.sha }}
+        persist-credentials: false
+    - name: Check out AI history (read with git show only)
+      uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+      with:
+        ref: ${{ github.sha }}
+        path: source
+        fetch-depth: 0
+        persist-credentials: false
+    - name: Check out BE history (schemas.json of the running BE)
+      uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+      with:
+        repository: CAUCapstoneDesignPipeline/capstone_code_BE
+        path: be-source
+        fetch-depth: 0
+        persist-credentials: false
+    - name: Validate caller and inputs before cloud authentication
+      run: python3 deploy/gcp/ai_auto.py validate
+    - uses: ./.github/actions/gcloud
+      with:
+        workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+        service_account: ${{ vars.GCP_DEPLOY_SERVICE_ACCOUNT }}
+    - name: Plan from the recorded app and AI releases
+      id: plan
+      env:
+        SCHEMA_EXPORT: ${{ needs.ai-schema.outputs.export }}
+      run: python3 deploy/gcp/ai_auto.py plan
+
+  ai-widen:
+    needs: [tool, publish, ai-plan]
+    if: always() && needs.ai-plan.result == 'success' && needs.ai-plan.outputs.widen == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    environment: production
+    concurrency:
+      group: gcp-app-release
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      COMPONENT: ai
+      OPERATION: ${{ inputs.operation }}
+      SOURCE_SHA: ${{ github.sha }}
+      IMAGE_DIGEST: ${{ needs.publish.outputs.digest }}
+      DEPLOY_TOOL_SHA: ${{ needs.tool.outputs.sha }}
+      GCP_DEPLOY_ENABLED: ${{ vars.GCP_DEPLOY_ENABLED }}
+      GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+      GCP_ZONE: ${{ vars.GCP_ZONE }}
+      GCP_VM_NAME: ${{ vars.GCP_VM_NAME }}
+    steps:
+    - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+      with:
+        repository: CAUCapstoneDesignPipeline/capstone_deploy
+        ref: ${{ needs.tool.outputs.sha }}
+        persist-credentials: false
+    - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+      with:
+        ref: ${{ github.sha }}
+        path: source
+        fetch-depth: 0
+        persist-credentials: false
+    - name: Validate caller and inputs before cloud authentication
+      run: python3 deploy/gcp/ai_auto.py validate
+    - uses: ./.github/actions/gcloud
+      with:
+        workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+        service_account: ${{ vars.GCP_DEPLOY_SERVICE_ACCOUNT }}
+    - name: Release the app accepting both the current and the target AI
+      env:
+        BUNDLE: ${{ needs.ai-plan.outputs.bundle }}
+      run: python3 deploy/gcp/ai_auto.py widen
+
+  ai-host:
+    needs: [tool, publish, ai-plan, ai-widen]
+    if: always() && needs.ai-plan.result == 'success' && needs.ai-plan.outputs.noop == 'false' && (needs.ai-widen.result == 'success' || needs.ai-widen.result == 'skipped')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    environment: ai-production
+    concurrency:
+      group: gcp-ai-release
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      COMPONENT: ai
+      OPERATION: ${{ inputs.operation }}
+      SOURCE_SHA: ${{ github.sha }}
+      IMAGE_DIGEST: ${{ needs.publish.outputs.digest }}
+      DEPLOY_TOOL_SHA: ${{ needs.tool.outputs.sha }}
+      GCP_DEPLOY_ENABLED: ${{ vars.GCP_DEPLOY_ENABLED }}
+      GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+      GCP_ZONE: ${{ vars.GCP_ZONE }}
+      GCP_VM_NAME: ${{ vars.GCP_VM_NAME }}
+    steps:
+    - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+      with:
+        repository: CAUCapstoneDesignPipeline/capstone_deploy
+        ref: ${{ needs.tool.outputs.sha }}
+        persist-credentials: false
+    - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+      with:
+        ref: ${{ github.sha }}
+        path: source
+        fetch-depth: 0
+        persist-credentials: false
+    - name: Validate caller and inputs before cloud authentication
+      run: python3 deploy/gcp/ai_auto.py validate
+    - uses: ./.github/actions/gcloud
+      with:
+        workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+        service_account: ${{ vars.GCP_DEPLOY_SERVICE_ACCOUNT }}
+    - name: Switch the AI host
+      env:
+        BUNDLE: ${{ needs.ai-plan.outputs.bundle }}
+      run: python3 deploy/gcp/ai_auto.py ai
+
+  ai-narrow:
+    needs: [tool, publish, ai-plan, ai-host]
+    if: always() && needs.ai-host.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    environment: production
+    concurrency:
+      group: gcp-app-release
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      COMPONENT: ai
+      OPERATION: ${{ inputs.operation }}
+      SOURCE_SHA: ${{ github.sha }}
+      IMAGE_DIGEST: ${{ needs.publish.outputs.digest }}
+      DEPLOY_TOOL_SHA: ${{ needs.tool.outputs.sha }}
+      GCP_DEPLOY_ENABLED: ${{ vars.GCP_DEPLOY_ENABLED }}
+      GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+      GCP_ZONE: ${{ vars.GCP_ZONE }}
+      GCP_VM_NAME: ${{ vars.GCP_VM_NAME }}
+    steps:
+    - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+      with:
+        repository: CAUCapstoneDesignPipeline/capstone_deploy
+        ref: ${{ needs.tool.outputs.sha }}
+        persist-credentials: false
+    - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+      with:
+        ref: ${{ github.sha }}
+        path: source
+        fetch-depth: 0
+        persist-credentials: false
+    - name: Validate caller and inputs before cloud authentication
+      run: python3 deploy/gcp/ai_auto.py validate
+    - uses: ./.github/actions/gcloud
+      with:
+        workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+        service_account: ${{ vars.GCP_DEPLOY_SERVICE_ACCOUNT }}
+    - name: Release the app pinning the target AI only
+      env:
+        BUNDLE: ${{ needs.ai-plan.outputs.bundle }}
+      run: python3 deploy/gcp/ai_auto.py narrow
+
+  # A stopped release (for example an edited applied migration) becomes an open issue in the calling repository.
+  notify:
+    needs: [tool, publish, app, ai-schema, ai-plan, ai-widen, ai-host, ai-narrow]
+    if: failure()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      COMPONENT: ${{ inputs.component }}
+      OPERATION: ${{ inputs.operation }}
+      STOP_REASON: ${{ needs.app.outputs.stop_reason || needs.ai-plan.outputs.stop_reason }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      SOURCE_SHA: ${{ github.sha }}
+    steps:
+    - name: Open or update the stopped-release issue
+      run: |-
+        title="[CD] ${COMPONENT} 배포가 멈춤"
+        body="$(printf '%s\n\n- 동작: `%s`\n- 커밋: `%s`\n- 실행: %s\n- 이유: %s\n' \
+          "운영 배포가 끝나지 않았습니다. 원인을 고친 뒤 같은 실행을 다시 돌리거나 새로 릴리즈하고 이 이슈를 닫아 주세요." \
+          "${OPERATION}" "${SOURCE_SHA}" "${RUN_URL}" "${STOP_REASON:-실행 로그 확인 필요}")"
+        number="$(gh issue list --state open --search "in:title \"${title}\"" --json number,title \
+          --jq "map(select(.title == \"${title}\")) | .[0].number // empty")"
+        if [ -n "${number}" ]; then
+          gh issue comment "${number}" --body "${body}"
+        else
+          gh issue create --title "${title}" --body "${body}"
+        fi

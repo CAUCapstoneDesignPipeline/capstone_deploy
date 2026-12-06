@@ -1,0 +1,49 @@
+name: CI
+'on':
+  pull_request: {}
+  push:
+    branches:
+    - main
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  verify:
+    name: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+    - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+      with:
+        persist-credentials: false
+    - name: Deploy tool and plan guard tests
+      run: |-
+        python3 -m unittest discover -s deploy/gcp/tests -v
+        python3 -m unittest discover -s infra/gcp/tests -v
+        bash -n deploy/gcp/install.sh deploy/gcp/metadata-boundary.sh deploy/gcp/image-smoke.sh
+    - name: Workflow pins and trust boundaries
+      run: python3 deploy/checks/workflows.py
+    - name: Recorded configuration is well formed
+      run: |-
+        python3 - <<'PYCODE'
+        import json, sys
+        sys.path.insert(0, 'deploy/gcp')
+        import auto, ai_auto
+        app = json.load(open(auto.CONFIG))
+        assert set(app) == set(auto.CONFIG_FIELDS) | {'ai'} and set(app['ai']) == set(auto.CONFIG_AI_FIELDS)
+        ai = json.load(open(ai_auto.CONFIG))
+        assert not set(ai) & set(ai_auto.RELEASE_FIELDS) and 'sourceSha' not in ai['idf']
+        PYCODE
+    - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e
+      with:
+        terraform_version: 1.16.0
+        terraform_wrapper: false
+    - name: Terraform format, validation and policy tests
+      working-directory: infra/gcp/production
+      run: |-
+        terraform fmt -check -recursive ..
+        terraform init -backend=false -input=false
+        terraform validate
+        terraform test

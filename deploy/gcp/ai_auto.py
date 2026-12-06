@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""Automatic AI release from an AI develop push: widen the BE attestation, switch the AI, narrow it again.
+"""AI release (image, configuration or rollback): widen the BE attestation, switch the AI, narrow it again.
 
 BE quarantines AI on the first response whose meta matches no attested stamp, and the stamps change with the AI
-code. So one AI release is four steps, each its own job in gcp-ai-cd-reusable.yml:
+code. So one AI release is four steps, each its own job in release.yml:
 
   plan     (app deployer)  read both recorded states and the installed attestation; prove the offline stamps
                            reproduce it; derive the AI target; gate schema/profiles; compute widened/narrow
                            attestations. Emits a bundle (job output) for the next steps.
   widen    (app deployer)  if the stamps change: app release whose attestation accepts current AND target stamps
-  ai       (AI deployer)   AI release through the AI host protocol (deploy/gcp/submit.py of the AI repository)
+  ai       (AI deployer)   AI release through the AI host protocol (immutable objects, detached unit, journal)
   narrow   (app deployer)  app release pinning the target AI image, release and its own attestation
 
 Every app release goes through the host as in auto.py (expected release, journal, smoke incl. capabilities);
@@ -31,15 +31,15 @@ import time
 
 import ai_attestation as att
 import auto
+import caller
 from contract import ReleaseError, checksum, match, require, validate, validate_request, ai_enabled, DIGEST, ID, SHA
 import host
 import pipeline
 from storage import Cloud
 
-REPOSITORY = 'CAUCapstoneDesignPipeline/capstone_code_AI'
-REPOSITORY_ID = '1397258740'
-REF = 'refs/heads/develop'
-WORKFLOW = REPOSITORY + '/.github/workflows/gcp-cd.yml@' + REF
+CONFIG = 'config/ai.json'
+# What a release decides itself; every other field of the AI manifest is configuration (config/ai.json).
+RELEASE_FIELDS = ('kind', 'schemaVersion', 'releaseId', 'image', 'sourceSha')
 AI_BUCKET = 'capsnote-169516793433-ai-releases'
 AI_IMAGE = re.escape('asia-northeast3-docker.pkg.dev/capsnote/capstone-ai/ai@') + DIGEST
 AI_CONTENT = '/etc/capstone-gcp/ai/'
@@ -54,19 +54,8 @@ STEPS = ('validate', 'plan', 'widen', 'ai', 'narrow')
 
 # ------------------------------------------------------------------------------------------- identity
 def identity(env, root):
-    require(env.get('GITHUB_REPOSITORY') == REPOSITORY and env.get('GITHUB_REPOSITORY_ID') == REPOSITORY_ID
-            and env.get('GITHUB_REPOSITORY_OWNER_ID') == pipeline.OWNER, 'Unapproved caller')
-    require(env.get('GITHUB_REF') == REF and env.get('GITHUB_EVENT_NAME') in auto.EVENTS, 'Develop push or dispatch only')
-    require(env.get('GITHUB_WORKFLOW_REF') == WORKFLOW, 'Wrong caller workflow')
-    require(env.get('GCP_DEPLOY_ENABLED') == 'true', 'Deployment disabled')
-    operation = env.get('OPERATION')
-    require(operation in ('deploy', 'rollback'), 'Invalid operation')
-    require(match(SHA, env.get('DEPLOY_TOOL_SHA')), 'Immutable tool required')
-    actual = subprocess.check_output(['git', '-C', str(root), 'rev-parse', 'HEAD'], text=True).strip()
-    require(actual == env['DEPLOY_TOOL_SHA'], 'Tool checkout mismatch')
-    if operation == 'deploy':
-        require(match(SHA, env.get('SOURCE_SHA')) and env.get('SOURCE_SHA') == env.get('GITHUB_SHA'), 'Deploy only the pushed commit')
-        require(match(DIGEST, env.get('IMAGE_DIGEST')), 'Immutable digest required')
+    component, operation = caller.identity(env, root)
+    require(component == 'ai', 'AI repository only')
     return operation
 
 
@@ -100,6 +89,23 @@ def derive_ai(base, source, digest, now):
     return target
 
 
+def configure_ai(base, config, now):
+    """Recorded AI manifest with the reviewed configuration (same image and source), or None when unchanged."""
+    require(base.get('kind') == 'ai' and base.get('schemaVersion') == 1, 'Recorded AI manifest required')
+    require(isinstance(config, dict) and not set(config) & set(RELEASE_FIELDS) and isinstance(config.get('idf'), dict)
+            and 'sourceSha' not in config['idf'], 'Configuration must not carry release fields')
+    target = {key: base[key] for key in RELEASE_FIELDS}
+    target.update(copy.deepcopy(config))
+    # AI manifest.py requires idf.sourceSha == sourceSha.
+    target['idf'] = dict(target['idf'], sourceSha=base['sourceSha'])
+    if target == base:
+        return None
+    digest = hashlib.sha256(json.dumps(config, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    target['releaseId'] = 'cd-ai-config-%s-%s' % (time.strftime('%Y%m%d%H%M%S', time.gmtime(now)), digest[:7])
+    require(match(ID, target['releaseId']), 'Invalid AI target')
+    return target
+
+
 def app_release(base, kind, ai, attestation_sha, now):
     """App manifest pinning `ai` (image and release) and the attestation; everything else is the recorded release."""
     validate(base)
@@ -117,7 +123,8 @@ def app_release(base, kind, ai, attestation_sha, now):
     return validate(target)
 
 
-def plan(app, ai_state, ai_current, ai_previous, installed, sources, be_schemas, exported, operation, source, digest, now):
+def plan(app, ai_state, ai_current, ai_previous, installed, sources, be_schemas, exported, operation, source, digest, now,
+         config=None):
     """Bundle for the later steps, or {'noop': True}. Raises ReleaseError when a gate stops the release.
 
     app          recorded app state {'current','previous'} (manifests)
@@ -145,7 +152,7 @@ def plan(app, ai_state, ai_current, ai_previous, installed, sources, be_schemas,
     if pinned['releaseId'] != ai_current['releaseId']:
         # An earlier run switched the AI but did not narrow: finish that first (the AI step sees it is current).
         require(ai_state.get('previous') == pinned['releaseId'], 'App and AI records disagree; reconcile manually')
-        print('Finishing the pending narrow step for %s; push or dispatch again for newer commits' % ai_current['releaseId'])
+        print('Finishing the pending narrow step for %s; release again for newer commits' % ai_current['releaseId'])
         new = att.expected(sources[ai_current['sourceSha']], ai_current, used, document['expectedMeta'])
         return finish({'noop': False, 'operation': 'deploy', 'expectedAi': pinned['releaseId'], 'currentAi': pinned,
                        'target': ai_current, 'widen': None, 'narrow': att.build(ai_current, new),
@@ -153,6 +160,10 @@ def plan(app, ai_state, ai_current, ai_previous, installed, sources, be_schemas,
     if operation == 'rollback':
         require(ai_previous and ai_state.get('previous') == ai_previous['releaseId'], 'No previous AI release')
         target = ai_previous
+    elif operation == 'config':
+        target = configure_ai(ai_current, config, now)
+        if target is None:
+            return {'noop': True}
     else:
         target = derive_ai(ai_current, source, digest, now)
         if target is None:
@@ -166,8 +177,9 @@ def plan(app, ai_state, ai_current, ai_previous, installed, sources, be_schemas,
         require(idf_inputs(old) == idf_inputs(tsource) and all(after.get(k) == v for k, v in before.items()),
                 'Concept extraction changed; the pinned IDF needs a reviewed rebuild (manual release)')
     if exported is None:
-        # A rollback returns to an AI that already served this BE contract line; there is no export job for it.
-        require(operation == 'rollback', 'Schema export required')
+        # A rollback returns to an AI that already served this BE contract line, and a configuration change keeps
+        # the running source; there is no export job for either.
+        require(operation in ('rollback', 'config'), 'Schema export required')
     else:
         problems = att.schema_problems(be_schemas, exported)
         require(not problems, 'Running BE does not accept the target AI responses (sync schemas.json first): ' + ', '.join(problems[:5]))
@@ -176,7 +188,8 @@ def plan(app, ai_state, ai_current, ai_previous, installed, sources, be_schemas,
     widen = None
     if any(not all(s in meta.get(p, []) for s in new[p]) for p in used):
         widen = att.build(pinned, att.union(document['expectedMeta'], new))
-    return finish({'noop': False, 'operation': operation, 'expectedAi': ai_current['releaseId'], 'currentAi': ai_current,
+    return finish({'noop': False, 'operation': 'rollback' if operation == 'rollback' else 'deploy',
+                   'expectedAi': ai_current['releaseId'], 'currentAi': ai_current,
                    'target': target, 'widen': widen, 'narrow': narrow, 'sourceSha': target['sourceSha']}, current)
 
 
@@ -359,13 +372,17 @@ def main():
         ai_previous = ai_cloud.read('releases/%s.json' % ai_state['previous'])[0] if ai_state.get('previous') else None
         with pipeline.connection() as channel:
             installed = remote(channel, read_command(app['current']['ai']['attestationSha256']))
-        be_schemas = json.loads(subprocess.check_output(['git', '-C', str(root), 'show', '%s:src/main/resources/ai/schemas.json'
-                                                         % app['current']['be']['sourceSha']]))
+        be_schemas = json.loads(subprocess.check_output(['git', '-C', str(root / 'be-source'), 'show',
+                                                         '%s:src/main/resources/ai/schemas.json' % app['current']['be']['sourceSha']]))
         exported = unpack(env['SCHEMA_EXPORT']) if env.get('SCHEMA_EXPORT') else None
-        bundle = plan(app, ai_state, ai_current, ai_previous, installed, Sources(git_reader(str(root / 'ai-source'))),
-                      be_schemas, exported, operation, env.get('SOURCE_SHA'), env.get('IMAGE_DIGEST'), time.time())
+        if exported is not None:
+            # The export covers every AI model; compare the ones the running BE pins (a missing one is a problem).
+            exported = {name: exported.get(name) for name in be_schemas}
+        config = json.loads((root / CONFIG).read_text()) if operation == 'config' else None
+        bundle = plan(app, ai_state, ai_current, ai_previous, installed, Sources(git_reader(str(root / 'source'))),
+                      be_schemas, exported, operation, env.get('SOURCE_SHA'), env.get('IMAGE_DIGEST'), time.time(), config)
         if bundle['noop']:
-            print('Production already runs this AI image; nothing to deploy')
+            print('Production already runs this AI; nothing to release')
         else:
             print('Plan: AI %s -> %s, widen=%s' % (bundle['expectedAi'], bundle['target']['releaseId'], bundle['widen'] is not None))
         output(bundle=pack(bundle), noop=str(bundle['noop']).lower(), widen=str(not bundle['noop'] and bundle['widen'] is not None).lower())

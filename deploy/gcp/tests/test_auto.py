@@ -8,18 +8,19 @@ from unittest.mock import patch
 from test_engine import manifest
 from contract import ReleaseError
 import auto
-import pipeline
+import caller
 
 DIGEST = 'sha256:' + '9' * 64
+BE = 'CAUCapstoneDesignPipeline/capstone_code_BE'
 BACKUP = 'projects/capsnote/instances/capsnote-prod-pg16/backupRuns/1795672067739'
 NOW = 1794700000
 
 
 def env(repo, component, **extra):
-    number, _ = pipeline.REPOSITORIES[repo]
-    value = {'GITHUB_REPOSITORY': repo, 'GITHUB_REPOSITORY_ID': number, 'GITHUB_REPOSITORY_OWNER_ID': pipeline.OWNER,
-             'GITHUB_REF': 'refs/heads/main', 'GITHUB_EVENT_NAME': 'push', 'GITHUB_SHA': '7' * 40,
-             'GITHUB_WORKFLOW_REF': repo + '/.github/workflows/gcp-cd.yml@refs/heads/main',
+    number = caller.CALLERS[repo][0]
+    value = {'GITHUB_REPOSITORY': repo, 'GITHUB_REPOSITORY_ID': number, 'GITHUB_REPOSITORY_OWNER_ID': caller.OWNER,
+             'GITHUB_REF': 'refs/heads/main', 'GITHUB_EVENT_NAME': 'workflow_dispatch', 'GITHUB_SHA': '7' * 40,
+             'GITHUB_WORKFLOW_REF': repo + '/.github/workflows/release.yml@refs/heads/main',
              'GCP_DEPLOY_ENABLED': 'true', 'COMPONENT': component, 'OPERATION': 'deploy', 'DEPLOY_TOOL_SHA': 'a' * 40,
              'SOURCE_SHA': '7' * 40, 'IMAGE_DIGEST': DIGEST,
              'GCP_PROJECT_ID': 'capsnote', 'GCP_ZONE': 'asia-northeast3-a', 'GCP_VM_NAME': 'capsnote-prod-app'}
@@ -44,20 +45,74 @@ class FakeCloud:
 
 
 class AutoReleaseTest(unittest.TestCase):
+    def setUp(self):
+        branch = patch.object(caller, 'on_branch', return_value=True)
+        branch.start()
+        self.addCleanup(branch.stop)
+
     def test_identity_accepts_both_callers_and_rejects_everything_else(self):
-        with patch.object(auto.subprocess, 'check_output', return_value='a' * 40 + '\n'):
-            for repo, (_, component) in pipeline.REPOSITORIES.items():
+        apps = {repo: component for repo, (_, component, _) in caller.CALLERS.items() if component != 'ai'}
+        with patch.object(caller.subprocess, 'check_output', return_value='a' * 40 + '\n'), \
+                patch.object(caller, 'on_branch', return_value=True):
+            for repo, component in apps.items():
                 self.assertEqual(auto.identity(env(repo, component), Path('.')), (component, 'deploy'))
-                self.assertEqual(auto.identity(env(repo, component, GITHUB_EVENT_NAME='workflow_dispatch', OPERATION='rollback',
-                                                   SOURCE_SHA='', IMAGE_DIGEST=''), Path('.')), (component, 'rollback'))
+                for operation in ('rollback', 'config', 'manifest'):
+                    self.assertEqual(auto.identity(env(repo, component, OPERATION=operation, SOURCE_SHA='', IMAGE_DIGEST=''),
+                                                   Path('.')), (component, operation))
+                tag = 'refs/tags/v2026.12.07'
+                released = env(repo, component, GITHUB_EVENT_NAME='release', GITHUB_REF=tag,
+                               GITHUB_WORKFLOW_REF=repo + '/.github/workflows/release.yml@' + tag)
+                self.assertEqual(auto.identity(released, Path('.')), (component, 'deploy'))
+                with self.assertRaises(ReleaseError):
+                    auto.identity(dict(released, OPERATION='rollback'), Path('.'))
                 for key, value in [('GITHUB_REPOSITORY_ID', '1'), ('GITHUB_REPOSITORY_OWNER_ID', '2'),
-                                   ('GITHUB_REF', 'refs/heads/dev'), ('GITHUB_EVENT_NAME', 'pull_request'),
-                                   ('GITHUB_WORKFLOW_REF', repo + '/.github/workflows/gcp-deploy.yml@refs/heads/main'),
+                                   ('GITHUB_REF', 'refs/heads/dev'), ('GITHUB_EVENT_NAME', 'push'),
+                                   ('GITHUB_WORKFLOW_REF', repo + '/.github/workflows/ci.yml@refs/heads/main'),
                                    ('GCP_DEPLOY_ENABLED', 'false'), ('COMPONENT', 'web' if component == 'be' else 'be'),
                                    ('OPERATION', 'migrate'), ('DEPLOY_TOOL_SHA', 'b' * 40), ('SOURCE_SHA', '8' * 40),
                                    ('IMAGE_DIGEST', 'latest'), ('GCP_VM_NAME', 'other')]:
                     with self.subTest(repo=repo, key=key), self.assertRaises(ReleaseError):
                         auto.identity(env(repo, component, **{key: value}), Path('.'))
+                for ref in ('refs/tags/release-1', 'refs/heads/main', 'refs/pull/1/merge'):
+                    with self.subTest(repo=repo, ref=ref), self.assertRaises(ReleaseError):
+                        auto.identity(dict(released, GITHUB_REF=ref, GITHUB_WORKFLOW_REF=repo + '/.github/workflows/release.yml@' + ref),
+                                      Path('.'))
+        with patch.object(caller.subprocess, 'check_output', return_value='a' * 40 + '\n'), \
+                patch.object(caller, 'on_branch', return_value=False), self.assertRaises(ReleaseError):
+            auto.identity(env(BE, 'be'), Path('.'))
+
+    def test_config_overlays_only_reviewed_fields(self):
+        base = manifest()
+        config = {key: copy.deepcopy(base[key]) for key in auto.CONFIG_FIELDS}
+        self.assertIsNone(auto.configure(base, config, NOW))
+        version = base['secretVersions']['jwtSecret'].rsplit('/', 1)[0] + '/9'
+        config['secretVersions']['jwtSecret'] = version
+        target = auto.configure(base, config, NOW)
+        self.assertEqual(target['secretVersions']['jwtSecret'], version)
+        self.assertEqual((target['be'], target['web']), (base['be'], base['web']))
+        self.assertEqual(target['flyway']['before'], base['flyway']['after'])
+        self.assertTrue(target['releaseId'].startswith('cd-config-'))
+        request = auto.plan({'current': base, 'previous': None}, 'be', 'config', now=NOW, config=config)
+        self.assertEqual((request['operation'], request['expectedRelease']), ('deploy', base['releaseId']))
+        for bad in (dict(config, be=base['be']), {k: v for k, v in config.items() if k != 'proxy'}):
+            with self.assertRaises(ReleaseError):
+                auto.configure(base, bad, NOW)
+
+    def test_reviewed_manifest_comes_from_this_repository(self):
+        base = manifest()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / auto.RELEASES).mkdir(parents=True)
+            target = dict(copy.deepcopy(base), releaseId='reviewed-v2')
+            (root / auto.RELEASES / 'reviewed-v2.json').write_text(json.dumps(target))
+            (root / auto.RELEASES / 'other.json').write_text(json.dumps(target))
+            self.assertEqual(auto.reviewed(root, 'reviewed-v2', base), target)
+            self.assertIsNone(auto.reviewed(root, 'reviewed-v2', target))
+            for name in ('other', 'missing', '../reviewed-v2'):
+                with self.subTest(name=name), self.assertRaises(ReleaseError):
+                    auto.reviewed(root, name, base)
+            request = auto.plan({'current': base, 'previous': None}, 'be', 'manifest', manifest=target)
+            self.assertEqual((request['operationId'], request['operation']), ('reviewed-v2', 'deploy'))
 
     def test_web_swaps_only_the_web_image(self):
         base = manifest('old')

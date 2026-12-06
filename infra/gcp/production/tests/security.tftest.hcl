@@ -1,9 +1,7 @@
 # Provider mocks do not call Google or create resources. These tests verify plan-time invariants.
 mock_provider "google" {}
 variables {
-  app_image               = "projects/ubuntu-os-cloud/global/images/ubuntu-2404-noble-amd64-v20261001"
-  app_deploy_workflow_sha = "1111111111111111111111111111111111111111"
-  ai_deploy_workflow_sha  = "2222222222222222222222222222222222222222"
+  app_image = "projects/ubuntu-os-cloud/global/images/ubuntu-2404-noble-amd64-v20261001"
 }
 
 run "mvp_security_boundaries" {
@@ -77,7 +75,8 @@ run "mvp_security_boundaries" {
     condition = alltrue([
       strcontains(google_iam_workload_identity_pool_provider.github.attribute_condition, "assertion.repository_owner_id == '324880339'"),
       strcontains(google_iam_workload_identity_pool_provider.github.attribute_condition, "assertion.ref == 'refs/heads/main'"),
-      strcontains(google_iam_workload_identity_pool_provider.github.attribute_condition, "gcp-deploy-reusable.yml@1111111111111111111111111111111111111111"),
+      strcontains(google_iam_workload_identity_pool_provider.github.attribute_condition, "capstone_deploy/.github/workflows/release.yml@refs/heads/main"),
+      !strcontains(google_iam_workload_identity_pool_provider.github.attribute_condition, "gcp-cd.yml"),
       strcontains(google_iam_workload_identity_pool_provider.github.attribute_mapping["attribute.job_scope"], "assertion.repository_id"),
       length(google_service_account_iam_member.publisher_federation) == 2,
       length(google_service_account_iam_member.deployer_federation) == 2
@@ -153,15 +152,6 @@ run "reject_image_family" {
   variables { app_image = "projects/ubuntu-os-cloud/global/images/family/ubuntu-2404-lts-amd64" }
   expect_failures = [var.app_image]
 }
-run "reject_unreviewed_federation" {
-  command = plan
-  variables {
-    github_federation_enabled = true
-    app_deploy_workflow_sha   = "UNCONFIGURED"
-  }
-  expect_failures = [terraform_data.federation_gate]
-}
-
 run "budget_is_project_scoped_and_not_a_shutdown" {
   command = plan
   variables {
@@ -223,61 +213,52 @@ run "reject_non_seoul_zone" {
   expect_failures = [var.zone]
 }
 
-run "publisher_and_dns_preparation" {
+run "public_dns_preparation" {
   command = plan
-  variables {
-    github_app_publish_only = true
-    prepare_public_dns      = true
-  }
+  variables { prepare_public_dns = true }
   assert {
     condition = (
-      !google_iam_workload_identity_pool.github.disabled &&
-      !google_iam_workload_identity_pool_provider.github.disabled &&
-      strcontains(google_iam_workload_identity_pool_provider.github.attribute_condition, "assertion.environment == 'image-publish'") &&
-      !strcontains(google_iam_workload_identity_pool_provider.github.attribute_condition, "production") &&
-      !strcontains(google_iam_workload_identity_pool_provider.github.attribute_condition, local.ai_repo_id) &&
       one(google_dns_managed_zone.public).dns_name == "capsnote.art." &&
       one(google_dns_managed_zone.public).visibility == "public"
     )
-    error_message = "Preparation must admit app publishers only and use the intended public zone."
+    error_message = "Preparation must use the intended public zone."
   }
 }
 
-run "reject_ambiguous_federation" {
+run "release_workflow_trust" {
   command = plan
-  variables {
-    github_app_publish_only   = true
-    github_federation_enabled = true
-  }
-  expect_failures = [var.github_app_publish_only]
-}
-
-run "app_deploy_excludes_publishers_and_ai" {
-  command = plan
-  variables { github_app_deploy_only = true }
+  variables { github_federation_enabled = true }
   assert {
-    condition = (
-      !google_iam_workload_identity_pool_provider.github.disabled &&
-      strcontains(google_iam_workload_identity_pool_provider.github.attribute_condition, local.deploy_workflow) &&
-      !strcontains(google_iam_workload_identity_pool_provider.github.attribute_condition, local.ai_repo_id) &&
-      !strcontains(google_iam_workload_identity_pool_provider.github.attribute_condition, "image-publish")
-    )
-    error_message = "App deploy must require the reviewed reusable workflow and exclude AI and all publishers."
+    condition = alltrue([
+      !google_iam_workload_identity_pool.github.disabled,
+      !google_iam_workload_identity_pool_provider.github.disabled,
+      strcontains(google_iam_workload_identity_pool_provider.github.attribute_condition, "assertion.job_workflow_ref == 'CAUCapstoneDesignPipeline/capstone_deploy/.github/workflows/release.yml@refs/heads/main'"),
+      strcontains(google_iam_workload_identity_pool_provider.github.attribute_condition, "assertion.workflow_ref == assertion.repository + '/.github/workflows/release.yml@' + assertion.ref"),
+      strcontains(google_iam_workload_identity_pool_provider.github.attribute_condition, "((assertion.event_name == 'release' && assertion.ref.startsWith('refs/tags/v')) || assertion.event_name == 'workflow_dispatch')"),
+      strcontains(google_iam_workload_identity_pool_provider.github.attribute_condition, "assertion.repository_id == '1397258740' && assertion.repository == 'CAUCapstoneDesignPipeline/capstone_code_AI' && (assertion.ref == 'refs/heads/develop' || assertion.event_name == 'release') && assertion.environment in ['image-publish', 'production', 'ai-production']"),
+      strcontains(google_iam_workload_identity_pool_provider.github.attribute_condition, "assertion.repository_id == '1397266620' && assertion.repository == 'CAUCapstoneDesignPipeline/capstone_code_BE' && (assertion.ref == 'refs/heads/main' || assertion.event_name == 'release') && assertion.environment in ['image-publish', 'production']"),
+      !strcontains(google_iam_workload_identity_pool_provider.github.attribute_condition, "gcp-cd"),
+      length(google_iam_workload_identity_pool_provider.github.attribute_condition) <= 4096
+    ])
+    error_message = "The release workflow must be bound to capstone_deploy main, the caller's own release.yml, an allowed ref and a protected environment."
   }
 }
-run "reject_app_deploy_without_pin" {
+
+run "legacy_cd_is_an_explicit_addition" {
   command = plan
   variables {
-    github_app_deploy_only  = true
-    app_deploy_workflow_sha = "refs/heads/main"
+    github_federation_enabled = true
+    legacy_cd_enabled         = true
+    app_cd_workflow_sha       = "1111111111111111111111111111111111111111"
+    ai_cd_workflow_sha        = "2222222222222222222222222222222222222222"
   }
-  expect_failures = [var.github_app_deploy_only]
-}
-run "reject_overlapping_app_modes" {
-  command = plan
-  variables {
-    github_app_deploy_only  = true
-    github_app_publish_only = true
+  assert {
+    condition = alltrue([
+      strcontains(google_iam_workload_identity_pool_provider.github.attribute_condition, "capstone_deploy/.github/workflows/release.yml@refs/heads/main"),
+      strcontains(google_iam_workload_identity_pool_provider.github.attribute_condition, "gcp-cd-reusable.yml@1111111111111111111111111111111111111111"),
+      strcontains(google_iam_workload_identity_pool_provider.github.attribute_condition, "gcp-ai-cd-reusable.yml@2222222222222222222222222222222222222222"),
+      length(google_iam_workload_identity_pool_provider.github.attribute_condition) <= 4096
+    ])
+    error_message = "During the transition the pinned automatic release workflows stay trusted next to the release workflow."
   }
-  expect_failures = [var.github_app_deploy_only]
 }

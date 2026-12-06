@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Fail-closed BE image publication helpers. Credentials stay in memory."""
+"""Fail-closed image publication helpers for the three product repositories. Credentials stay in memory.
+
+Runs from the checkout of this tool with the caller's source in ./source.
+"""
 import argparse
 import json
 import os
@@ -9,15 +12,13 @@ import subprocess
 import urllib.error
 import urllib.request
 
-REPOSITORY = 'CAUCapstoneDesignPipeline/capstone_code_BE'
-REPOSITORY_ID = '1397266620'
-OWNER_ID = '324880339'
+import caller
+from contract import ReleaseError
+
 SHA = r'[0-9a-f]{40}'
 DIGEST = r'sha256:[0-9a-f]{64}'
-# Manual publication, or the automatic release (gcp-cd.yml calls gcp-publish-image.yml) on a main push or dispatch.
-CALLERS = {('workflow_dispatch', REPOSITORY + '/.github/workflows/gcp-publish-image.yml@refs/heads/main'),
-           ('push', REPOSITORY + '/.github/workflows/gcp-cd.yml@refs/heads/main'),
-           ('workflow_dispatch', REPOSITORY + '/.github/workflows/gcp-cd.yml@refs/heads/main')}
+# component -> Artifact Registry repository/package
+REGISTRY = {'be': ('capstone-be', 'be'), 'web': ('capstone-web', 'web'), 'ai': ('capstone-ai', 'ai')}
 
 
 def require(pattern, value, message):
@@ -26,30 +27,33 @@ def require(pattern, value, message):
     return value
 
 
-def configuration(env):
-    if (env.get('GITHUB_REPOSITORY') != REPOSITORY
-            or env.get('GITHUB_REPOSITORY_ID') != REPOSITORY_ID
-            or env.get('GITHUB_REPOSITORY_OWNER_ID') != OWNER_ID
-            or env.get('GITHUB_REF') != 'refs/heads/main'
-            or (env.get('GITHUB_EVENT_NAME'), env.get('GITHUB_WORKFLOW_REF')) not in CALLERS
-            or env.get('GCP_IMAGE_PUBLISH_ENABLED') != 'true'):
-        raise ValueError('Publication requires the enabled canonical main workflow')
+def configuration(env, source=Path('source')):
+    try:
+        component, branch = caller.caller(env)
+    except ReleaseError:
+        raise ValueError('Publication requires the canonical release workflow') from None
+    if env.get('GCP_IMAGE_PUBLISH_ENABLED') != 'true':
+        raise ValueError('Publication disabled')
     sha = require(SHA, env.get('GITHUB_SHA', ''), 'Invalid source SHA')
+    if not caller.on_branch(source, sha, branch):
+        raise ValueError('Released commit is not on the deploy branch')
     project = require(r'[a-z][a-z0-9-]{4,28}[a-z0-9]', env.get('GCP_PROJECT_ID', ''), 'Invalid project')
-    if env.get('GCP_REGION') != 'asia-northeast3' or env.get('AR_REPOSITORY') != 'capstone-be':
-        raise ValueError('Only Seoul capstone-be publication is supported')
+    repository, package = REGISTRY[component]
+    if env.get('GCP_REGION') != 'asia-northeast3' or env.get('AR_REPOSITORY') != repository:
+        raise ValueError('Only the Seoul repository of this component is supported')
     number = require(r'[1-9][0-9]+', env.get('GCP_PROJECT_NUMBER', ''), 'Invalid project number')
     require(r'projects/' + number + r'/locations/global/workloadIdentityPools/[a-z0-9-]+/providers/[a-z0-9-]+',
             env.get('GCP_WIF_PROVIDER', ''), 'Invalid WIF provider')
     require(r'[a-z][a-z0-9-]+@' + re.escape(project) + r'\.iam\.gserviceaccount\.com',
             env.get('GCP_IMAGE_SERVICE_ACCOUNT', ''), 'Invalid publisher account')
-    image = f'asia-northeast3-docker.pkg.dev/{project}/capstone-be/be'
-    return {'image': image, 'source_sha': sha, 'tag': f'{image}:sha-{sha}', 'project': project}
+    image = f'asia-northeast3-docker.pkg.dev/{project}/{repository}/{package}'
+    return {'image': image, 'source_sha': sha, 'tag': f'{image}:sha-{sha}', 'project': project,
+            'repository': repository, 'package': package, 'source': 'https://github.com/' + env['GITHUB_REPOSITORY']}
 
 
 def lookup_tag(config, token, opener=urllib.request.urlopen):
     name = (f"projects/{config['project']}/locations/asia-northeast3/"
-            f"repositories/capstone-be/packages/be/tags/sha-{config['source_sha']}")
+            f"repositories/{config['repository']}/packages/{config['package']}/tags/sha-{config['source_sha']}")
     request = urllib.request.Request('https://artifactregistry.googleapis.com/v1/' + name,
                                      headers={'Authorization': 'Bearer ' + token})
     try:
@@ -72,13 +76,12 @@ def metadata(config, digest, inspection):
     image = inspection[0]
     labels = image['Config'].get('Labels') or {}
     if (labels.get('org.opencontainers.image.revision') != config['source_sha']
-            or labels.get('org.opencontainers.image.source') != 'https://github.com/' + REPOSITORY
+            or labels.get('org.opencontainers.image.source') != config['source']
             or image.get('Architecture') != 'amd64' or image.get('Os') != 'linux'
             or image['Config'].get('User', '').split(':')[0] in ('', 'root', '0')):
         raise ValueError('Published image does not match verified source/platform/user')
     return {'sourceSha': config['source_sha'], 'image': config['image'] + '@' + digest,
-            'digest': digest, 'platform': 'linux/amd64', 'runtimeVerified': True,
-            'aiEnabled': False, 'releaseProtocol': 4}
+            'digest': digest, 'platform': 'linux/amd64', 'runtimeVerified': True}
 
 
 def output(values):
@@ -93,7 +96,7 @@ def main():
     args = parser.parse_args()
     config = configuration(os.environ)
     if args.operation == 'preflight':
-        output(config)
+        output({key: config[key] for key in ('image', 'tag')})
     elif args.operation == 'lookup':
         token = subprocess.run(['gcloud', 'auth', 'print-access-token'], check=True,
                                capture_output=True, text=True, timeout=30).stdout.strip()

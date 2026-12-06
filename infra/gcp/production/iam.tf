@@ -133,14 +133,14 @@ resource "google_service_account_iam_member" "deployer_act_as_runtime" {
 resource "google_iam_workload_identity_pool" "github" {
   workload_identity_pool_id = "capsnote-github"
   display_name              = "CAPSNOTE GitHub Actions"
-  disabled                  = !local.github_pool_enabled
-  depends_on                = [google_project_service.required, terraform_data.federation_gate]
+  disabled                  = !var.github_federation_enabled
+  depends_on                = [google_project_service.required]
 }
 
 resource "google_iam_workload_identity_pool_provider" "github" {
   workload_identity_pool_id          = google_iam_workload_identity_pool.github.workload_identity_pool_id
   workload_identity_pool_provider_id = "github"
-  disabled                           = !local.github_pool_enabled
+  disabled                           = !var.github_federation_enabled
   attribute_mapping = {
     "google.subject"                = "assertion.sub"
     "attribute.repository_id"       = "assertion.repository_id"
@@ -148,62 +148,33 @@ resource "google_iam_workload_identity_pool_provider" "github" {
     "attribute.ref"                 = "assertion.ref"
     "attribute.job_scope"           = "assertion.repository_id + '_' + ('environment' in assertion ? assertion.environment : '')"
   }
-  attribute_condition = (var.github_app_deploy_only ? local.app_deploy_condition :
-  var.github_app_publish_only ? local.app_publish_condition : local.full_github_condition)
+  attribute_condition = local.github_condition
   oidc { issuer_uri = "https://token.actions.githubusercontent.com" }
   # Empty allowed_audiences uses Google's provider-resource-name audience validation.
 }
 
 locals {
-  github_pool_enabled   = var.github_federation_enabled || var.github_app_publish_only || var.github_app_deploy_only
-  app_deploy_condition  = <<-CEL
-    assertion.repository_owner_id == '${local.github_owner_id}' &&
-    assertion.event_name == 'workflow_dispatch' && assertion.ref == 'refs/heads/main' &&
-    'environment' in assertion && assertion.environment == 'production' &&
-    'job_workflow_ref' in assertion && assertion.job_workflow_ref == '${local.deploy_workflow}' &&
-    ((assertion.repository_id == '${local.github_repos.be.id}' && assertion.workflow_ref == '${local.github_owner}/${local.github_repos.be.name}/.github/workflows/gcp-deploy.yml@refs/heads/main') ||
-     (assertion.repository_id == '${local.github_repos.web.id}' && assertion.workflow_ref == '${local.github_owner}/${local.github_repos.web.name}/.github/workflows/gcp-deploy.yml@refs/heads/main'))
-  CEL
-  app_publish_condition = <<-CEL
-    assertion.repository_owner_id == '${local.github_owner_id}' &&
-    assertion.event_name == 'workflow_dispatch' && assertion.ref == 'refs/heads/main' &&
-    'environment' in assertion && assertion.environment == 'image-publish' &&
-    ((assertion.repository_id == '${local.github_repos.be.id}' && assertion.workflow_ref == '${local.github_owner}/${local.github_repos.be.name}/.github/workflows/gcp-publish-image.yml@refs/heads/main') ||
-     (assertion.repository_id == '${local.github_repos.web.id}' && assertion.workflow_ref == '${local.github_owner}/${local.github_repos.web.name}/.github/workflows/gcp-publish-image.yml@refs/heads/main'))
-  CEL
-  full_github_condition = <<-CEL
-    assertion.repository_owner_id == '${local.github_owner_id}' &&
-    'environment' in assertion &&
-    (
-      (assertion.repository_id in ['${local.github_repos.be.id}', '${local.github_repos.web.id}'] &&
-       assertion.ref == 'refs/heads/main' &&
-       (
-         (assertion.environment == 'image-publish' &&
-           ((assertion.repository_id == '${local.github_repos.be.id}' && assertion.workflow_ref in ['${local.github_owner}/${local.github_repos.be.name}/.github/workflows/gcp-publish-image.yml@refs/heads/main', '${local.github_owner}/${local.github_repos.be.name}/.github/workflows/gcp-cd.yml@refs/heads/main']) ||
-            (assertion.repository_id == '${local.github_repos.web.id}' && assertion.workflow_ref in ['${local.github_owner}/${local.github_repos.web.name}/.github/workflows/gcp-publish-image.yml@refs/heads/main', '${local.github_owner}/${local.github_repos.web.name}/.github/workflows/gcp-cd.yml@refs/heads/main']))) ||
-         (assertion.environment == 'production' && 'job_workflow_ref' in assertion &&
-           ((assertion.job_workflow_ref == '${local.deploy_workflow}' &&
-             ((assertion.repository_id == '${local.github_repos.be.id}' && assertion.workflow_ref == '${local.github_owner}/${local.github_repos.be.name}/.github/workflows/gcp-deploy.yml@refs/heads/main') ||
-              (assertion.repository_id == '${local.github_repos.web.id}' && assertion.workflow_ref == '${local.github_owner}/${local.github_repos.web.name}/.github/workflows/gcp-deploy.yml@refs/heads/main'))) ||
-            (assertion.job_workflow_ref == '${local.cd_workflow}' &&
-             ((assertion.repository_id == '${local.github_repos.be.id}' && assertion.workflow_ref == '${local.github_owner}/${local.github_repos.be.name}/.github/workflows/gcp-cd.yml@refs/heads/main') ||
-              (assertion.repository_id == '${local.github_repos.web.id}' && assertion.workflow_ref == '${local.github_owner}/${local.github_repos.web.name}/.github/workflows/gcp-cd.yml@refs/heads/main')))))
-       )) ||
-      (assertion.repository_id == '${local.ai_repo_id}' && assertion.ref == '${local.ai_release_ref}' &&
-       (
-         (assertion.environment == 'image-publish' &&
-           assertion.workflow_ref in ['${local.ai_repo}/.github/workflows/gcp-publish-image.yml@${local.ai_release_ref}', '${local.ai_repo}/.github/workflows/gcp-cd.yml@${local.ai_release_ref}']) ||
-         (assertion.environment == 'ai-production' && 'job_workflow_ref' in assertion &&
-           ((assertion.job_workflow_ref == '${local.ai_repo}/.github/workflows/gcp-deploy-reusable.yml@${var.ai_deploy_workflow_sha}' &&
-             assertion.workflow_ref == '${local.ai_repo}/.github/workflows/gcp-deploy.yml@${local.ai_release_ref}') ||
-            (assertion.job_workflow_ref == '${local.ai_cd_workflow}' &&
-             assertion.workflow_ref == '${local.ai_repo}/.github/workflows/gcp-cd.yml@${local.ai_release_ref}'))) ||
-         (assertion.environment == 'production' && 'job_workflow_ref' in assertion &&
-           assertion.job_workflow_ref == '${local.ai_cd_workflow}' &&
-           assertion.workflow_ref == '${local.ai_repo}/.github/workflows/gcp-cd.yml@${local.ai_release_ref}')
-       ))
-    )
-  CEL
+  # A product repository's release.yml, started by a published release on a v* tag or by a dispatch on its
+  # deploy branch, running the jobs of the deploy repository's release workflow. The tool additionally checks
+  # that a tagged commit belongs to the deploy branch; tag rulesets restrict who may create v* tags.
+  release_callers = {
+    (local.github_repos.be.id)  = { repo = "${local.github_owner}/${local.github_repos.be.name}", ref = "refs/heads/main", environments = "['image-publish', 'production']" }
+    (local.github_repos.web.id) = { repo = "${local.github_owner}/${local.github_repos.web.name}", ref = "refs/heads/main", environments = "['image-publish', 'production']" }
+    (local.ai_repo_id)          = { repo = local.ai_repo, ref = local.ai_release_ref, environments = "['image-publish', 'production', 'ai-production']" }
+  }
+  release_condition = join(" && ", [
+    "'job_workflow_ref' in assertion && assertion.job_workflow_ref == '${local.release_workflow}'",
+    "assertion.workflow_ref == assertion.repository + '/.github/workflows/release.yml@' + assertion.ref",
+    "((assertion.event_name == 'release' && assertion.ref.startsWith('refs/tags/v')) || assertion.event_name == 'workflow_dispatch')",
+    "(${join(" || ", [for id, caller in local.release_callers : "(assertion.repository_id == '${id}' && assertion.repository == '${caller.repo}' && (assertion.ref == '${caller.ref}' || assertion.event_name == 'release') && assertion.environment in ${caller.environments})"])})"
+  ])
+  # Transitional: the commit-pinned automatic releases (gcp-cd.yml of each product repository calling the
+  # reusable workflows in capstone_code_BE). Removed once every repository releases through capstone_deploy.
+  legacy_cd_condition = join(" || ", [
+    "(assertion.repository_id in ['${local.github_repos.be.id}', '${local.github_repos.web.id}'] && assertion.ref == 'refs/heads/main' && assertion.workflow_ref == assertion.repository + '/.github/workflows/gcp-cd.yml@refs/heads/main' && (assertion.environment == 'image-publish' || (assertion.environment == 'production' && 'job_workflow_ref' in assertion && assertion.job_workflow_ref == '${local.cd_workflow}')))",
+    "(assertion.repository_id == '${local.ai_repo_id}' && assertion.ref == '${local.ai_release_ref}' && assertion.workflow_ref == assertion.repository + '/.github/workflows/gcp-cd.yml@${local.ai_release_ref}' && (assertion.environment == 'image-publish' || (assertion.environment in ['production', 'ai-production'] && 'job_workflow_ref' in assertion && assertion.job_workflow_ref == '${local.ai_cd_workflow}')))"
+  ])
+  github_condition = "assertion.repository_owner_id == '${local.github_owner_id}' && 'environment' in assertion && ((${local.release_condition})${var.legacy_cd_enabled ? " || ${local.legacy_cd_condition}" : ""})"
 }
 
 resource "google_service_account_iam_member" "publisher_federation" {
