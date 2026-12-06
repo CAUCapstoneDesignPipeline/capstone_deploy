@@ -87,38 +87,8 @@ locals {
     be  = { id = "1397266620", name = "capstone_code_BE", registry = "capstone-be" }
     web = { id = "1397258129", name = "capstone_code_FE", registry = "capstone-web" }
   }
-  # Automatic image-only release (gcp-cd.yml on a main push). UNCONFIGURED never matches a job_workflow_ref.
-  cd_workflow = "${local.github_owner}/capstone_code_BE/.github/workflows/gcp-cd-reusable.yml@${var.app_cd_workflow_sha}"
-  # Automatic AI release (AI gcp-cd.yml on a develop push). UNCONFIGURED never matches.
-  ai_cd_workflow = "${local.github_owner}/capstone_code_BE/.github/workflows/gcp-ai-cd-reusable.yml@${var.ai_cd_workflow_sha}"
-  secret_ids     = toset(["db-password", "jwt-secret", "google-client-secret", "allowed-emails"])
+  secret_ids = toset(["db-password", "jwt-secret", "google-client-secret", "allowed-emails"])
   # The single release workflow of the deploy repository. Its main branch is protected and holds only deploy
   # code, so the branch itself is the reviewed pin: no commit SHA to move when the tool changes.
   release_workflow = "${local.github_owner}/capstone_deploy/.github/workflows/release.yml@refs/heads/main"
-}
-
-
-variable "app_cd_workflow_sha" {
-  description = "Reviewed immutable BE commit of gcp-cd-reusable.yml for the automatic release; UNCONFIGURED disables it."
-  type        = string
-  default     = "UNCONFIGURED"
-  validation {
-    condition     = var.app_cd_workflow_sha == "UNCONFIGURED" || can(regex("^[a-f0-9]{40}$", var.app_cd_workflow_sha))
-    error_message = "Automatic release pin must be a full commit SHA or UNCONFIGURED."
-  }
-}
-variable "ai_cd_workflow_sha" {
-  description = "Reviewed immutable BE commit of gcp-ai-cd-reusable.yml for the automatic AI release; UNCONFIGURED disables it."
-  type        = string
-  default     = "UNCONFIGURED"
-  validation {
-    condition     = var.ai_cd_workflow_sha == "UNCONFIGURED" || can(regex("^[a-f0-9]{40}$", var.ai_cd_workflow_sha))
-    error_message = "Automatic AI release pin must be a full commit SHA or UNCONFIGURED."
-  }
-}
-
-variable "legacy_cd_enabled" {
-  description = "Transitional: also trust the commit-pinned gcp-cd workflows (app_cd_workflow_sha, ai_cd_workflow_sha)."
-  type        = bool
-  default     = false
 }

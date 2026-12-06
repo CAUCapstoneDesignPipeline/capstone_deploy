@@ -243,22 +243,3 @@ run "release_workflow_trust" {
     error_message = "The release workflow must be bound to capstone_deploy main, the caller's own release.yml, an allowed ref and a protected environment."
   }
 }
-
-run "legacy_cd_is_an_explicit_addition" {
-  command = plan
-  variables {
-    github_federation_enabled = true
-    legacy_cd_enabled         = true
-    app_cd_workflow_sha       = "1111111111111111111111111111111111111111"
-    ai_cd_workflow_sha        = "2222222222222222222222222222222222222222"
-  }
-  assert {
-    condition = alltrue([
-      strcontains(google_iam_workload_identity_pool_provider.github.attribute_condition, "capstone_deploy/.github/workflows/release.yml@refs/heads/main"),
-      strcontains(google_iam_workload_identity_pool_provider.github.attribute_condition, "gcp-cd-reusable.yml@1111111111111111111111111111111111111111"),
-      strcontains(google_iam_workload_identity_pool_provider.github.attribute_condition, "gcp-ai-cd-reusable.yml@2222222222222222222222222222222222222222"),
-      length(google_iam_workload_identity_pool_provider.github.attribute_condition) <= 4096
-    ])
-    error_message = "During the transition the pinned automatic release workflows stay trusted next to the release workflow."
-  }
-}
