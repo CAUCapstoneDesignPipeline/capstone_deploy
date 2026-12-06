@@ -306,6 +306,23 @@ def ai_step(env, cloud, bundle, ssh, sleep=time.sleep):
     raise ReleaseError('AI host still running; rerun continues the same operation')
 
 
+def prune_command(keep):
+    """Fixed root command removing AI images the host no longer needs (each release pulls about 10 GB)."""
+    require(keep and all(match(AI_IMAGE, image) for image in keep), 'Invalid image to keep')
+    repository = keep[0].split('@', 1)[0]
+    return ("sudo sh -c 'for i in $(docker images --digests --format \"{{.Repository}}@{{.Digest}}\" %s); do "
+            "case \" %s \" in *\" $i \"*) ;; *) docker rmi \"$i\" >/dev/null 2>&1 || true ;; esac; done'"
+            % (repository, ' '.join(keep)))
+
+
+def prune(bundle, ssh):
+    """Keep the new and the previous image for rollback; never fail a finished release over cleanup."""
+    try:
+        ssh(prune_command(sorted({bundle['target']['image'], bundle['currentAi']['image']})), check=False)
+    except Exception:
+        print('AI image cleanup did not finish; the release itself succeeded')
+
+
 # ------------------------------------------------------------------------------------------------ main
 def token():
     return auto.token()
@@ -359,6 +376,7 @@ def main():
             return result.stdout
 
         ai_step(env, Cloud(AI_BUCKET, token=token), bundle, ssh)
+        prune(bundle, ssh)
         return
     require(env.get('GCP_PROJECT_ID') == 'capsnote' and env.get('GCP_ZONE') == 'asia-northeast3-a'
             and env.get('GCP_VM_NAME') == 'capsnote-prod-app', 'Wrong app target')

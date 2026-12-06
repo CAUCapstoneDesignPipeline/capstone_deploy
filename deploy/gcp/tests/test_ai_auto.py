@@ -275,3 +275,20 @@ class AiAutoTest(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+    def test_image_cleanup_keeps_current_and_previous_and_never_fails(self):
+        old, new = AI_IMAGE, AI_IMAGE[:-64] + '2' * 64
+        command = ai_auto.prune_command(sorted({old, new}))
+        self.assertIn(' %s %s ' % tuple(sorted({old, new})), command)
+        self.assertIn(AI_IMAGE.split('@')[0] + ');', command)
+        for bad in ([], ['ubuntu:latest'], [old + '; rm -rf /']):
+            with self.assertRaises(ReleaseError):
+                ai_auto.prune_command(bad)
+        calls = []
+
+        def ssh(command, check=True):
+            calls.append((command, check))
+            raise TimeoutError
+
+        ai_auto.prune({'target': {'image': new}, 'currentAi': {'image': old}}, ssh)
+        self.assertEqual(calls, [(command, False)])
