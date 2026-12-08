@@ -61,10 +61,10 @@
       "verify": "low"
     },
     "models": {
-      "analogy_hypotheses": "claude-opus-5-5",
-      "analogy_map": "claude-opus-5-5",
-      "analogy_rank": "claude-opus-5-5",
-      "analogy_verify": "claude-sonnet-5-5",
+      "analogy_hypotheses": "claude-sonnet-5-5",
+      "analogy_map": "claude-sonnet-5-5",
+      "analogy_rank": "claude-sonnet-5-5",
+      "analogy_verify": "claude-opus-5-5",
       "chat": "claude-sonnet-5-5",
       "explain": "claude-opus-5-5",
       "facts": "claude-opus-5-5",
