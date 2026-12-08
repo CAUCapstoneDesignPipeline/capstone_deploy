@@ -9,7 +9,7 @@ run "mvp_security_boundaries" {
   assert {
     condition = (
       google_compute_instance.app.machine_type == "e2-standard-2" &&
-      google_compute_instance.ai.machine_type == "e2-highmem-2" &&
+      google_compute_instance.ai.machine_type == "e2-standard-4" &&
       google_sql_database_instance.main.settings[0].tier == "db-custom-1-3840" &&
       google_sql_database_instance.main.database_version == "POSTGRES_16" &&
       google_sql_database_instance.main.settings[0].edition == "ENTERPRISE" &&
@@ -19,7 +19,7 @@ run "mvp_security_boundaries" {
       google_compute_instance.app.boot_disk[0].initialize_params[0].size == 50 &&
       google_compute_instance.ai.boot_disk[0].initialize_params[0].size == 100
     )
-    error_message = "The 50-day budget must retain app 2/8, AI 2/16, SQL 1/3.75 and existing disks. Re-cost larger plans."
+    error_message = "The 50-day budget must retain app 2/8, AI 4/16, SQL 1/3.75 and existing disks. Re-cost larger plans."
   }
   assert {
     condition = (
