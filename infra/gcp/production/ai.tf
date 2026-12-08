@@ -1,9 +1,9 @@
 # AI infrastructure is created in the first provisioning batch. Product AI remains off
 # until the BE integration and release contract are implemented and validated.
 variable "ai_machine_type" {
-  description = "50-day budget baseline: 2 vCPU / 16 GiB. Retain model memory; re-cost any override."
+  description = "Production default e2-standard-4: 4 vCPU / 16 GiB. Retain model memory; re-cost any override."
   type        = string
-  default     = "e2-highmem-2"
+  default     = "e2-standard-4"
   validation {
     condition     = contains(["e2-highmem-2", "e2-standard-4", "e2-standard-8"], var.ai_machine_type)
     error_message = "Keep at least 16 GiB for the CPU model; larger sizes require latency measurements and a revised budget."
