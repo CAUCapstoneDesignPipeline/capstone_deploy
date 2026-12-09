@@ -8,8 +8,14 @@ The attestation is what BE AiPipelineConfiguration reads: {"releaseManifest": <A
                        app/services/<files> in order, first 12 hex (code_revision)
   LLM profiles         provider = release provider.name, model = release provider.models.<role>,
                        modelRevision "<model>@<code hash>"; derive also answers without the LLM (local/llm/<hash>)
+  typed links          a non-LLM method that also needs the relation LLM (requires "typer", links-hybrid-1):
+                       provider "local+<name>", model "<method>:<relation model>", modelRevision "<model>@<code hash>"
   extract profiles     cfg/idf versions of the pinned IDF; unchanged while the release IDF is unchanged, so the
-                       current attestation's stamp is kept (the AI server refuses to start on an IDF mismatch)
+                       current attestation's stamp is kept (the AI server refuses to start on an IDF mismatch);
+                       a profile not attested yet gets that stamp under its own id.
+                       A profile with LLM relations (extract-hybrid-2) is that same stamp with the relation LLM:
+                       provider "local+<name>", model "kiwi-tfidf-markdown+<relation model>", prompt
+                       "<relation prompt>+rules-<cfg>" (app/api/v1/extract.py); concept filters and students are refused
   embedding profiles   app/core/config.py EMBEDDING_PROFILES and the release model pin
 
 Ported from the reviewed cold-start tool (prep/be-v5/make-attestation.py, offline part); the current production
@@ -23,8 +29,11 @@ from contract import ReleaseError, require
 from host import AI_EMBEDDING, STAMP_LIMITS
 
 STAMP_FIELDS = tuple(STAMP_LIMITS)
-# Reasoning operation -> release provider.models role.
-LLM_ROLE = {'explain': 'explain', 'facts': 'facts', 'derive': 'sound'}
+# Reasoning operation -> release provider.models role (AI app/main.py: the edge and explanation judges share "verify").
+LLM_ROLE = {'explain': 'explain', 'facts': 'facts', 'derive': 'sound', 'edges': 'verify', 'explanation': 'verify'}
+# Deterministic extractor (app/api/v1/extract.py) and the relation typer prompt constant it adds for LLM relations.
+KIWI = 'kiwi-tfidf-markdown'
+RELATION_PROMPT = ('app/services/relations/typer.py', 'PROMPT_VERSION')
 
 
 def content(value):
@@ -108,6 +117,26 @@ def stamps(entry):
     return list(entry)
 
 
+def constant(source, path, name):
+    """A module-level string constant (`NAME = "..."`) of one AI file."""
+    for node in ast.parse(source.read(path).decode()).body:
+        if isinstance(node, ast.Assign) and [getattr(t, 'id', None) for t in node.targets] == [name] \
+                and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+            return node.value.value
+    raise ReleaseError('AI constant not found: %s %s' % (path, name))
+
+
+def kiwi_base(current):
+    """(modelRevision, rules prompt, preprocessing) of the pinned IDF, from the current deterministic-extractor stamps."""
+    found = set()
+    for entry in current.values():
+        for value in stamps(entry):
+            if isinstance(value, dict) and value.get('model', '').split('+')[0] == KIWI:
+                found.add((value['modelRevision'], value['promptVersion'].split('+')[-1], value['preprocessingVersion']))
+    require(len(found) == 1, 'No single current extractor stamp to derive extract profiles from')
+    return found.pop()
+
+
 def expected(source, release, used, current):
     """profile -> [stamps] for the profiles BE uses (`used`), computed from `source` for `release`."""
     reasoning, extract, embedding = source.profiles()
@@ -117,6 +146,10 @@ def expected(source, release, used, current):
         if profile in reasoning:
             p = reasoning[profile]
             revision = source.code_revision(p['files'])
+            if p['model'] != 'llm' and 'typer' in p.get('requires', ()):
+                model = '%s:%s' % (p['model'], llm['models']['relation'])
+                out[profile] = [stamp(profile, 'local+' + llm['name'], model, '%s@%s' % (model, revision), p['prompt'])]
+                continue
             if p['model'] != 'llm':
                 out[profile] = [stamp(profile, 'local', p['model'], revision, p['prompt'])]
                 continue
@@ -128,10 +161,19 @@ def expected(source, release, used, current):
             else:
                 out[profile] = [with_llm]
         elif profile in extract:
-            require('llm' not in extract[profile].get('relations', '').split('+') and not extract[profile].get('concept_filter'),
-                    'Extract profile is not deterministic: ' + profile)
-            require(profile in current, 'No current stamp for the extract profile ' + profile)
-            out[profile] = stamps(current[profile])
+            p = extract[profile]
+            require(not any(p.get(k) for k in ('concept_filter', 'student', 'llm_concepts', 'decisions')),
+                    'Extract profile is not the deterministic extractor: ' + profile)
+            if 'llm' not in p.get('relations', '').split('+') and profile in current:
+                out[profile] = stamps(current[profile])
+                continue
+            # Not attested yet (a profile switch, or back after one): the same extractor stamp, under this profile.
+            revision, rules, pre = kiwi_base(current)
+            if 'llm' not in p.get('relations', '').split('+'):
+                out[profile] = [stamp(profile, 'local', KIWI, revision, rules, pre)]
+                continue
+            out[profile] = [stamp(profile, 'local+' + llm['name'], '%s+%s' % (KIWI, llm['models']['relation']), revision,
+                                  '%s+%s' % (constant(source, *RELATION_PROMPT), rules), pre)]
         elif profile in embedding:
             p = embedding[profile]
             require(p['backend'] == 'sentence-transformers' and (p['model'], p['revision']) == (AI_EMBEDDING['name'], AI_EMBEDDING['revision'])
