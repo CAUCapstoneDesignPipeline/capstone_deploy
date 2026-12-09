@@ -9,6 +9,7 @@
     "analogy": true,
     "chat": true,
     "explain": true,
+    "link_cards": false,
     "relation": true,
     "verify": true
   },
@@ -56,6 +57,9 @@
       "chat": "low",
       "explain": "medium",
       "facts": "medium",
+      "link_check": "medium",
+      "link_generate": "medium",
+      "link_screen": "medium",
       "relation": "low",
       "sound": "medium",
       "verify": "low"
@@ -68,6 +72,9 @@
       "chat": "claude-sonnet-5-5",
       "explain": "claude-opus-5-5",
       "facts": "claude-opus-5-5",
+      "link_check": "claude-sonnet-5-5",
+      "link_generate": "claude-opus-5-5",
+      "link_screen": "claude-haiku-5-5",
       "relation": "claude-opus-5-5",
       "sound": "claude-opus-5-5",
       "verify": "claude-opus-5-5"
