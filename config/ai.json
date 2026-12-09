@@ -9,7 +9,7 @@
     "analogy": true,
     "chat": true,
     "explain": true,
-    "link_cards": false,
+    "link_cards": true,
     "relation": true,
     "verify": true
   },
