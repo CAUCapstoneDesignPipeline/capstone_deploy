@@ -83,7 +83,7 @@
     "timeoutSeconds": 90
   },
   "runtime": {
-    "maxInflight": 5
+    "maxInflight": 8
   },
   "secrets": {
     "providerKey": "projects/capsnote/secrets/capsnote-prod-ai-provider-key/versions/5",
