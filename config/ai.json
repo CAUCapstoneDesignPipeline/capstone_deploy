@@ -86,7 +86,7 @@
     "maxInflight": 8
   },
   "secrets": {
-    "providerKey": "projects/capsnote/secrets/capsnote-prod-ai-provider-key/versions/5",
+    "providerKey": "projects/capsnote/secrets/capsnote-prod-ai-provider-key/versions/6",
     "serviceToken": "projects/capsnote/secrets/capsnote-prod-ai-service-token/versions/1",
     "tlsBundle": "projects/capsnote/secrets/capsnote-prod-ai-tls-bundle/versions/1"
   },
