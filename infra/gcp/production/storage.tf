@@ -21,7 +21,6 @@ resource "google_artifact_registry_repository" "images" {
     }
   }
   depends_on = [google_project_service.required]
-  lifecycle { prevent_destroy = true }
 }
 
 resource "google_storage_bucket" "releases" {
@@ -60,5 +59,4 @@ resource "google_secret_manager_secret" "runtime" {
     }
   }
   depends_on = [google_project_service.required]
-  lifecycle { prevent_destroy = true }
 }
