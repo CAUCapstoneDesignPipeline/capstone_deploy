@@ -45,3 +45,14 @@ class PlanGuardTest(unittest.TestCase):
         budget['amount'][0]['specified_amount'][0]['units'] = '0'
         with self.assertRaises(guard.InvalidPlan):
             guard.check(plan, self.backend)
+
+    def test_shutdown_allows_deletes_but_keeps_buckets_and_budget(self):
+        for kind in ('google_compute_instance', 'google_sql_database_instance', 'google_secret_manager_secret'):
+            with self.subTest(kind=kind):
+                self.assertFalse(guard.check(self.plan(kind, None, ['delete']), self.backend, shutdown=True)['approval'])
+        self.assertFalse(guard.check(self.plan('google_monitoring_alert_policy', {'enabled': False}, ['update']), self.backend, shutdown=True)['approval'])
+        for plan in (self.plan('google_storage_bucket', None, ['delete']),
+                     self.plan('google_billing_budget', None, ['delete']),
+                     self.plan('google_compute_address', {}, ['delete', 'create'])):
+            with self.subTest(kind=plan['resource_changes'][0]['type']), self.assertRaises(guard.InvalidPlan):
+                guard.check(plan, self.backend, shutdown=True)

@@ -47,7 +47,7 @@ resource "google_monitoring_alert_policy" "capacity" {
   for_each              = local.alerts
   display_name          = "${local.prefix}-${each.key}"
   combiner              = "OR"
-  enabled               = var.notification_email != null
+  enabled               = var.notification_email != null && !var.shutdown
   notification_channels = google_monitoring_notification_channel.email[*].name
   conditions {
     display_name = "Sustained usage for 10 minutes"
@@ -74,7 +74,7 @@ resource "google_monitoring_alert_policy" "runtime_health" {
   for_each              = toset(["app", "ai"])
   display_name          = "${local.prefix}-${each.key}-readiness-tls"
   combiner              = "OR"
-  enabled               = var.notification_email != null
+  enabled               = var.notification_email != null && !var.shutdown
   notification_channels = google_monitoring_notification_channel.email[*].name
   conditions {
     display_name = "Runtime degraded or TLS certificate expires within 30 days"
