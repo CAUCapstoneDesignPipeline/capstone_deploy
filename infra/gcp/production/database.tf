@@ -2,17 +2,17 @@ resource "google_sql_database_instance" "main" {
   name                = "${local.prefix}-pg16"
   region              = local.region
   database_version    = "POSTGRES_16"
-  deletion_protection = true
+  deletion_protection = !var.shutdown
   settings {
     edition                     = "ENTERPRISE"
     tier                        = var.db_tier
     availability_type           = var.db_availability_type
-    activation_policy           = "ALWAYS"
+    activation_policy           = var.shutdown ? "NEVER" : "ALWAYS"
     disk_type                   = "PD_SSD"
     disk_size                   = var.db_disk_size_gb
     disk_autoresize             = true
     disk_autoresize_limit       = 500
-    deletion_protection_enabled = true
+    deletion_protection_enabled = !var.shutdown
     connector_enforcement       = "REQUIRED"
     ip_configuration {
       ipv4_enabled                                  = false
@@ -43,7 +43,6 @@ resource "google_sql_database_instance" "main" {
     }
   }
   depends_on = [google_service_networking_connection.sql]
-  lifecycle { prevent_destroy = true }
 }
 
 # Empty database only. Restore the source (including Flyway history) BEFORE starting BE.
@@ -51,7 +50,6 @@ resource "google_sql_database_instance" "main" {
 resource "google_sql_database" "app" {
   name     = "capstone"
   instance = google_sql_database_instance.main.name
-  lifecycle { prevent_destroy = true }
 }
 
 # Fresh namespace on the existing instance. The legacy database is independent.
@@ -59,6 +57,5 @@ resource "google_sql_database" "cold_start" {
   name            = "capstone_live"
   instance        = google_sql_database_instance.main.name
   charset         = "UTF8"
-  deletion_policy = "PREVENT"
-  lifecycle { prevent_destroy = true }
+  deletion_policy = var.shutdown ? "ABANDON" : "PREVENT"
 }

@@ -2,7 +2,8 @@ resource "google_compute_instance" "app" {
   name                = "${local.prefix}-app"
   zone                = var.zone
   machine_type        = var.app_machine_type
-  deletion_protection = true
+  deletion_protection = !var.shutdown
+  desired_status      = var.shutdown ? "TERMINATED" : null
   # A reviewed resize can stop the VM; this is intentionally not a zero-downtime deployment.
   allow_stopping_for_update = true
   boot_disk {
@@ -42,5 +43,4 @@ resource "google_compute_instance" "app" {
   # Intentionally no app startup script / remote-exec. This root creates the infrastructure;
   # GCP runtime installation, metadata isolation, TLS and AI-off smoke are a separate gate.
   depends_on = [google_project_iam_member.runtime]
-  lifecycle { prevent_destroy = true }
 }

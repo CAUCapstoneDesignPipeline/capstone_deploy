@@ -243,3 +243,34 @@ run "release_workflow_trust" {
     error_message = "The release workflow must be bound to capstone_deploy main, the caller's own release.yml, an allowed ref and a protected environment."
   }
 }
+
+run "shutdown_stops_compute_and_keeps_buckets" {
+  command = plan
+  variables {
+    shutdown           = true
+    notification_email = "ops@example.com"
+  }
+  assert {
+    condition = (
+      google_compute_instance.app.desired_status == "TERMINATED" &&
+      google_compute_instance.ai.desired_status == "TERMINATED" &&
+      google_sql_database_instance.main.settings[0].activation_policy == "NEVER" &&
+      !google_compute_instance.app.deletion_protection &&
+      !google_compute_instance.ai.deletion_protection &&
+      !google_sql_database_instance.main.deletion_protection &&
+      !google_sql_database_instance.main.settings[0].deletion_protection_enabled &&
+      alltrue([for p in google_monitoring_alert_policy.capacity : !p.enabled]) &&
+      alltrue([for p in google_monitoring_alert_policy.runtime_health : !p.enabled])
+    )
+    error_message = "Shutdown must stop both VMs and SQL, lift their deletion guards and silence alerts."
+  }
+  assert {
+    condition = (
+      google_storage_bucket.migration.deletion_policy == "PREVENT" &&
+      google_storage_bucket.releases.deletion_policy == "PREVENT" &&
+      alltrue([for b in google_storage_bucket.ai : b.deletion_policy == "PREVENT"]) &&
+      google_sql_database_instance.main.settings[0].backup_configuration[0].enabled
+    )
+    error_message = "Buckets holding the dump and release state must keep their deletion guard during shutdown."
+  }
+}

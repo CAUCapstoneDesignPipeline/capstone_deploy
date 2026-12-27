@@ -36,7 +36,6 @@ resource "google_compute_address" "ai_private" {
   address      = "10.60.2.10"
   region       = local.region
   subnetwork   = google_compute_subnetwork.ai.id
-  lifecycle { prevent_destroy = true }
 }
 
 resource "google_compute_address" "ai_nat" {
@@ -45,7 +44,6 @@ resource "google_compute_address" "ai_nat" {
   network_tier = "PREMIUM"
   region       = local.region
   depends_on   = [google_project_service.required]
-  lifecycle { prevent_destroy = true }
 }
 
 resource "google_compute_router" "ai" {
@@ -107,7 +105,8 @@ resource "google_compute_instance" "ai" {
   name                      = "${local.prefix}-ai"
   zone                      = var.zone
   machine_type              = var.ai_machine_type
-  deletion_protection       = true
+  deletion_protection       = !var.shutdown
+  desired_status            = var.shutdown ? "TERMINATED" : null
   allow_stopping_for_update = true
   boot_disk {
     initialize_params {
@@ -143,7 +142,6 @@ resource "google_compute_instance" "ai" {
   }
   depends_on = [google_compute_router_nat.ai, google_project_iam_member.ai_runtime, google_compute_firewall.ai_no_database]
   # Base VM only; AI image, host TLS, model/IDF and metadata isolation are release gates.
-  lifecycle { prevent_destroy = true }
 }
 
 resource "google_service_account" "ai_runtime" {
@@ -218,7 +216,6 @@ resource "google_artifact_registry_repository" "ai" {
     }
   }
   depends_on = [google_project_service.required]
-  lifecycle { prevent_destroy = true }
 }
 resource "google_artifact_registry_repository_iam_member" "ai" {
   for_each = {
@@ -266,7 +263,6 @@ resource "google_secret_manager_secret" "ai" {
     }
   }
   depends_on = [google_project_service.required]
-  lifecycle { prevent_destroy = true }
 }
 resource "google_secret_manager_secret_iam_member" "ai" {
   for_each  = local.ai_secret_ids

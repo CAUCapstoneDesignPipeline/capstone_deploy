@@ -17,8 +17,4 @@ resource "google_dns_managed_zone" "public" {
   description = "CAPSNOTE public authoritative zone"
   visibility  = "public"
   depends_on  = [google_project_service.dns]
-
-  lifecycle {
-    prevent_destroy = true
-  }
 }

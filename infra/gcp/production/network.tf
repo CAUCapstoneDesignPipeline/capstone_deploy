@@ -35,7 +35,6 @@ resource "google_compute_address" "app" {
   address_type = "EXTERNAL"
   network_tier = "PREMIUM"
   depends_on   = [google_project_service.required]
-  lifecycle { prevent_destroy = true }
 }
 
 resource "google_compute_firewall" "https" {

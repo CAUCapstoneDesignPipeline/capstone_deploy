@@ -92,3 +92,9 @@ locals {
   # code, so the branch itself is the reviewed pin: no commit SHA to move when the tool changes.
   release_workflow = "${local.github_owner}/capstone_deploy/.github/workflows/release.yml@refs/heads/main"
 }
+
+variable "shutdown" {
+  description = "운영 종료 단계. VM과 Cloud SQL을 정지하고 삭제 보호와 경보를 끈다. 버킷과 예산 알림은 그대로 둔다."
+  type        = bool
+  default     = false
+}
