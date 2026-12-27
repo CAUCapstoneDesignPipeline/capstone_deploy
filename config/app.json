@@ -5,7 +5,12 @@
     "currency": "USD",
     "policySha256": "86ed97567097513ec921badb816defbf8c16f7fdf25d347f8162e40222cc08e2",
     "pollMs": 5000,
-    "profiles": {},
+    "profiles": {
+      "edges": "edges-llm-2",
+      "extract": "extract-hybrid-2",
+      "links": "links-hybrid-1",
+      "verify-explanation": "explanation-hybrid-3"
+    },
     "serviceToken": "projects/capsnote/secrets/capsnote-prod-ai-service-token/versions/1"
   },
   "bootstrapRevision": "9e17851fae5ce74e5deac2ec4acb3e0c83c186c2",

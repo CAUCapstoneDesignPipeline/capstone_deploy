@@ -13,6 +13,7 @@ GCP는 이 저장소 `main`의 `.github/workflows/release.yml`만 운영 권한�
 | 새 버전 배포 | GitHub Release를 게시한다. 태그는 `v`로 시작하고 배포 브랜치(BE·FE `main`, AI `develop`)에 있는 커밋이어야 한다 |
 | 되돌리기 | Actions → Release → Run workflow → `rollback` |
 | 설정 변경 | 이 저장소의 `config/app.json`이나 `config/ai.json`을 PR로 고친 뒤, BE(앱 설정)나 AI(AI 설정) 저장소에서 `config`로 실행 |
+| BE의 AI profile 변경 | `config/app.json`의 `ai.profiles`를 PR로 고친 뒤, AI 저장소에서 `config`를 먼저 실행하고(새 profile을 attestation에 넣는다) BE 저장소에서 `config`를 실행 |
 | 검토한 manifest 그대로 배포 | `deploy/gcp/releases/<id>.json`을 PR로 넣은 뒤 BE에서 `manifest`로 실행 |
 
 릴리즈는 현재 운영 상태에서 이미지만 바꿔 올립니다. 운영 상태의 기준은 GCS의 `state.json`입니다.

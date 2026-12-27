@@ -38,6 +38,8 @@ import pipeline
 from storage import Cloud
 
 CONFIG = 'config/ai.json'
+# The BE profiles the next app `config` run will pin (auto.py CONFIG); attested ahead so that run passes the host check.
+APP_CONFIG = 'config/app.json'
 # What a release decides itself; every other field of the AI manifest is configuration (config/ai.json).
 RELEASE_FIELDS = ('kind', 'schemaVersion', 'releaseId', 'image', 'sourceSha')
 AI_BUCKET = 'capsnote-169516793433-ai-releases'
@@ -124,7 +126,7 @@ def app_release(base, kind, ai, attestation_sha, now):
 
 
 def plan(app, ai_state, ai_current, ai_previous, installed, sources, be_schemas, exported, operation, source, digest, now,
-         config=None):
+         config=None, app_profiles=None):
     """Bundle for the later steps, or {'noop': True}. Raises ReleaseError when a gate stops the release.
 
     app          recorded app state {'current','previous'} (manifests)
@@ -132,6 +134,8 @@ def plan(app, ai_state, ai_current, ai_previous, installed, sources, be_schemas,
     installed    bytes of the attestation file the app release pins
     sources      sha -> ai_attestation.Source for AI commits
     be_schemas   schemas.json of the running BE; exported: the same names exported from the target AI source
+    app_profiles config/app.json ai.profiles: BE profiles the next app configuration switches to. The attestation
+                 covers them as well as the running ones, because an app `config` run keeps the installed attestation
     """
     current = app['current']
     validate(current)
@@ -143,12 +147,14 @@ def plan(app, ai_state, ai_current, ai_previous, installed, sources, be_schemas,
     require(pinned.get('releaseId') == current['ai']['release'] and pinned.get('image') == current['aiImage'],
             'Installed attestation is for another AI')
     require(pinned['releaseId'] != ai_current['releaseId'] or pinned == ai_current, 'Recorded AI manifest differs from the attested one')
-    used = sorted(set(host.ai_profiles(current).values()))
+    running = sorted(set(host.ai_profiles(current).values()))
+    configured = dict(current['ai'], profiles=app_profiles) if app_profiles is not None else current['ai']
+    used = sorted(set(running) | set(host.ai_profiles({'ai': configured}).values()))
     meta = att.normalized(document['expectedMeta'])
     # The method must reproduce the installed stamps of the pinned AI before it may produce anything new
     # (equal when narrowed, a subset while a widened release is installed).
-    again = att.expected(sources[pinned['sourceSha']], pinned, used, document['expectedMeta'])
-    require(all(all(s in meta.get(p, []) for s in again[p]) for p in used), 'Offline stamps do not reproduce the installed attestation')
+    again = att.expected(sources[pinned['sourceSha']], pinned, running, document['expectedMeta'])
+    require(all(all(s in meta.get(p, []) for s in again[p]) for p in running), 'Offline stamps do not reproduce the installed attestation')
     if pinned['releaseId'] != ai_current['releaseId']:
         # An earlier run switched the AI but did not narrow: finish that first (the AI step sees it is current).
         require(ai_state.get('previous') == pinned['releaseId'], 'App and AI records disagree; reconcile manually')
@@ -156,14 +162,17 @@ def plan(app, ai_state, ai_current, ai_previous, installed, sources, be_schemas,
         new = att.expected(sources[ai_current['sourceSha']], ai_current, used, document['expectedMeta'])
         return finish({'noop': False, 'operation': 'deploy', 'expectedAi': pinned['releaseId'], 'currentAi': pinned,
                        'target': ai_current, 'widen': None, 'narrow': att.build(ai_current, new),
-                       'sourceSha': ai_current['sourceSha']}, current)
+                       'sourceSha': ai_current['sourceSha']}, current, configured)
     if operation == 'rollback':
         require(ai_previous and ai_state.get('previous') == ai_previous['releaseId'], 'No previous AI release')
         target = ai_previous
     elif operation == 'config':
         target = configure_ai(ai_current, config, now)
         if target is None:
-            return {'noop': True}
+            if all(p in meta for p in used):
+                return {'noop': True}
+            # Same AI; only the BE profiles to switch to are new: the narrow step installs an attestation with them.
+            target = ai_current
     else:
         target = derive_ai(ai_current, source, digest, now)
         if target is None:
@@ -186,18 +195,23 @@ def plan(app, ai_state, ai_current, ai_previous, installed, sources, be_schemas,
     new = att.expected(tsource, target, used, document['expectedMeta'])
     narrow = att.build(target, new)
     widen = None
-    if any(not all(s in meta.get(p, []) for s in new[p]) for p in used):
+    # Only stamps the running BE may meet during the switch need a widened release first.
+    if any(not all(s in meta.get(p, []) for s in new[p]) for p in running):
         widen = att.build(pinned, att.union(document['expectedMeta'], new))
     return finish({'noop': False, 'operation': 'rollback' if operation == 'rollback' else 'deploy',
                    'expectedAi': ai_current['releaseId'], 'currentAi': ai_current,
-                   'target': target, 'widen': widen, 'narrow': narrow, 'sourceSha': target['sourceSha']}, current)
+                   'target': target, 'widen': widen, 'narrow': narrow, 'sourceSha': target['sourceSha']}, current, configured)
 
 
-def finish(bundle, current):
-    """Host attestation checks on what the widen and narrow releases will pin."""
-    for doc, release in ((bundle['narrow'], bundle['target']), (bundle['widen'], bundle['currentAi'])):
+def finish(bundle, current, configured=None):
+    """Host attestation checks on what the widen and narrow releases will pin; the narrow one also for the
+    configured BE profiles (`configured`: config/app.json ai block), which the next app `config` run switches to."""
+    checks = [(bundle['narrow'], bundle['target'], current['ai']), (bundle['widen'], bundle['currentAi'], current['ai'])]
+    if configured is not None:
+        checks.append((bundle['narrow'], bundle['target'], configured))
+    for doc, release, ai in checks:
         if doc is not None:
-            view = {'aiImage': release['image'], 'ai': dict(current['ai'], release=release['releaseId'])}
+            view = {'aiImage': release['image'], 'ai': dict(ai, release=release['releaseId'])}
             problems = host.attestation_problems(doc, view)
             require(not problems, 'Attestation self-check failed: ' + ', '.join(problems))
     return bundle
@@ -397,8 +411,10 @@ def main():
             # The export covers every AI model; compare the ones the running BE pins (a missing one is a problem).
             exported = {name: exported.get(name) for name in be_schemas}
         config = json.loads((root / CONFIG).read_text()) if operation == 'config' else None
+        app_profiles = json.loads((root / APP_CONFIG).read_text())['ai']['profiles']
         bundle = plan(app, ai_state, ai_current, ai_previous, installed, Sources(git_reader(str(root / 'source'))),
-                      be_schemas, exported, operation, env.get('SOURCE_SHA'), env.get('IMAGE_DIGEST'), time.time(), config)
+                      be_schemas, exported, operation, env.get('SOURCE_SHA'), env.get('IMAGE_DIGEST'), time.time(), config,
+                      app_profiles)
         if bundle['noop']:
             print('Production already runs this AI; nothing to release')
         else:

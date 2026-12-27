@@ -38,6 +38,7 @@ class FakeSource:
             reasoning[profile] = {'id': profile, 'operation': operation, 'model': model, 'prompt': profile, 'files': ('x.py',)}
         for profile in self.extra:
             reasoning[profile] = {'id': profile, 'operation': 'merge', 'model': 'rules', 'prompt': profile, 'files': ('x.py',)}
+        reasoning.update(getattr(self, 'dev', {}))
         embedding = {'embeddings-bge-m3-1': {'id': 'embeddings-bge-m3-1', 'backend': 'sentence-transformers',
                                              'model': host.AI_EMBEDDING['name'], 'revision': host.AI_EMBEDDING['revision'], 'prefix': ''}}
         return reasoning, extract, embedding
@@ -50,10 +51,25 @@ class FakeSource:
         return getattr(self, 'trees', {}).get(path, 'object-1:' + path)
 
     def read(self, path):
+        if path == 'app/services/relations/typer.py':
+            return b'PROMPT_VERSION = "relation-typing-1"\n'
         assert path == 'uv.lock', path
         kiwi = getattr(self, 'kiwi', '0.24.0')
         return ('[[package]]\nname = "kiwipiepy"\nversion = "%s"\nsource = { registry = "https://pypi.org/simple" }\n\n'
                 '[[package]]\nname = "kiwipiepy-model"\nversion = "%s"\n' % (kiwi, kiwi)).encode()
+
+
+def dev_source(source):
+    """Add the four dev profiles as the AI source declares them (app/services/reasoning, app/core/config.py)."""
+    source.extract = dict(getattr(source, 'extract', {}), **{'extract-hybrid-2': {'id': 'extract-hybrid-2', 'relations': 'rules+structure+llm'}})
+    source.dev = {
+        'links-hybrid-1': {'id': 'links-hybrid-1', 'operation': 'links', 'model': 'kiwi-tfidf-adamic-adar+llm-typing',
+                           'prompt': 'links-hybrid-1', 'files': ('x.py',), 'requires': ('extractor', 'typer')},
+        'edges-llm-2': {'id': 'edges-llm-2', 'operation': 'edges', 'model': 'llm', 'prompt': 'edges-llm-2', 'files': ('x.py',),
+                        'requires': ('edge_judge',)},
+        'explanation-hybrid-3': {'id': 'explanation-hybrid-3', 'operation': 'explanation', 'model': 'llm',
+                                 'prompt': 'explanation-llm-2', 'files': ('x.py',), 'requires': ('explanation_judge',)}}
+    return source
 
 
 def ai_release(name='ai-fixture-v3', image=AI_IMAGE, source='b' * 40):
@@ -289,6 +305,90 @@ class AiAutoTest(unittest.TestCase):
         ai_auto.prune({'target': {'image': new}, 'currentAi': {'image': old}}, ssh)
         self.assertEqual(calls, [(command, False)])
 
+    # ------------------------------------------------------------------ dev profiles (LLM relations and judges)
+    DEV = {'extract': 'extract-hybrid-2', 'links': 'links-hybrid-1', 'edges': 'edges-llm-2',
+           'verify-explanation': 'explanation-hybrid-3'}
+
+    def dev_world(self):
+        """world() whose AI source serves the four dev profiles and whose release pins relation/verify models."""
+        state, ai_state, release, installed, sources = world()
+        release['provider']['models'].update(relation='claude-opus-5-5', verify='claude-sonnet-5-5')
+        release['profiles'] = sorted(set(release['profiles']) | set(self.DEV.values()))
+        meta = att.expected(sources['b' * 40], release, USED, {'extract-det-3': EXTRACT})
+        installed = att.content(att.build(release, meta))
+        state['current']['ai']['attestationSha256'] = att.sha256(installed)
+        sources['b' * 40].extra = {'extract-hybrid-1'}
+        for source in sources.values():
+            dev_source(source)
+        return state, ai_state, release, installed, sources
+
+    def test_dev_profile_stamps_match_the_ai_meta(self):
+        _, _, release, _, sources = self.dev_world()
+        got = att.expected(sources['b' * 40], release, list(self.DEV.values()), {'extract-det-3': EXTRACT})
+        code = sha(b'v1')[:12]
+        typed = 'kiwi-tfidf-adamic-adar+llm-typing:claude-opus-5-5'
+        self.assertEqual(got, {
+            # app/api/v1/extract.py: deterministic stamp + relation LLM provider/model and the typer prompt
+            'extract-hybrid-2': [dict(EXTRACT, profileVersion='extract-hybrid-2', provider='local+anthropic',
+                                      model='kiwi-tfidf-markdown+claude-opus-5-5', promptVersion='relation-typing-1+rules-1')],
+            # app/api/v1/links.py: "<method>:<typer model>"
+            'links-hybrid-1': [att.stamp('links-hybrid-1', 'local+anthropic', typed, typed + '@' + code, 'links-hybrid-1')],
+            # app/api/v1/reasoning.py: judge provider/model; both judges use the "verify" role
+            'edges-llm-2': [att.stamp('edges-llm-2', 'anthropic', 'claude-sonnet-5-5', 'claude-sonnet-5-5@' + code, 'edges-llm-2')],
+            'explanation-hybrid-3': [att.stamp('explanation-hybrid-3', 'anthropic', 'claude-sonnet-5-5',
+                                               'claude-sonnet-5-5@' + code, 'explanation-llm-2')]})
+
+    def test_extract_profiles_outside_the_extractor_are_refused(self):
+        _, _, release, _, sources = self.dev_world()
+        source = sources['b' * 40]
+        for profile, fields in (('extract-hybrid-3', {'relations': 'rules+structure+llm', 'concept_filter': True}),
+                                ('extract-student-1', {'relations': 'rules+structure', 'student': 'extract-student-1'})):
+            source.extract = dict(source.extract, **{profile: dict(fields, id=profile)})
+            with self.subTest(profile), self.assertRaises(ReleaseError):
+                att.expected(source, release, [profile], {'extract-det-3': EXTRACT})
+        with self.assertRaises(ReleaseError):
+            att.expected(source, release, ['extract-hybrid-2'], {})
+
+    def test_switching_back_derives_the_deterministic_stamp(self):
+        _, _, release, _, sources = self.dev_world()
+        hybrid = att.expected(sources['b' * 40], release, ['extract-hybrid-2'], {'extract-det-3': EXTRACT})
+        self.assertEqual(att.expected(sources['b' * 40], release, ['extract-det-3'], hybrid), {'extract-det-3': [EXTRACT]})
+
+    def test_config_attests_the_profiles_the_app_switches_to(self):
+        state, ai_state, release, installed, sources = self.dev_world()
+        config = {key: copy.deepcopy(value) for key, value in release.items() if key not in ai_auto.RELEASE_FIELDS}
+        del config['idf']['sourceSha']
+        def run(profiles, conf=config):
+            return ai_auto.plan(state, ai_state, release, None, installed, sources, {}, None, 'config', None, None, NOW,
+                                conf, profiles)
+        self.assertEqual(run({}), {'noop': True})
+        # Same AI configuration: no AI change, only a narrow app release pinning the wider attestation.
+        bundle = run(self.DEV)
+        self.assertEqual((bundle['target'], bundle['widen'], bundle['expectedAi']), (release, None, release['releaseId']))
+        narrow = bundle['narrow']['expectedMeta']
+        self.assertTrue(set(USED) | set(self.DEV.values()) <= set(narrow))
+        old = att.normalized(json.loads(installed)['expectedMeta'])
+        self.assertTrue(all(att.stamps(narrow[p]) == old[p] for p in USED))
+        # The host check the app `config` run will face passes with the narrow attestation, not with the installed one.
+        app = copy.deepcopy(state['current'])
+        app['ai']['profiles'] = dict(self.DEV)
+        self.assertEqual(host.attestation_problems(bundle['narrow'], app), [])
+        self.assertIn('expectedMeta missing extract-hybrid-2', host.attestation_problems(json.loads(installed), app))
+        # With a configuration change the AI is released too, and the attestation still covers both sets.
+        changed = dict(config, runtime={'maxInflight': 5})
+        bundle = run(self.DEV, changed)
+        self.assertNotEqual(bundle['target']['releaseId'], release['releaseId'])
+        self.assertTrue(set(USED) | set(self.DEV.values()) <= set(bundle['narrow']['expectedMeta']))
+        # A profile the AI release does not list fails the plan, not the later app release.
+        unlisted = dict(changed, profiles=[p for p in release['profiles'] if p != 'explanation-hybrid-3'])
+        with self.assertRaises(ReleaseError):
+            run(self.DEV, unlisted)
+
+    def test_deploy_keeps_the_configured_profiles(self):
+        state, ai_state, release, installed, sources = self.dev_world()
+        bundle = ai_auto.plan(state, ai_state, release, None, installed, sources, {}, {}, 'deploy', '9' * 40, DIGEST, NOW,
+                              None, self.DEV)
+        self.assertTrue(set(self.DEV.values()) <= set(bundle['narrow']['expectedMeta']))
 
 if __name__ == '__main__':
     unittest.main()
